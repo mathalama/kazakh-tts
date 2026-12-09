@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tarfile
+import threading
 import time
 import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -50,6 +52,122 @@ def _remote_content_length(url: str, timeout: int = 30) -> int | None:
         return int(length) if length is not None else None
 
 
+def _download_hifitts_parallel(
+    archive_path: Path,
+    url: str,
+    remote_total: int,
+    connections: int,
+    show_progress: bool,
+    part_size: int = 32 * 1024 * 1024,
+    read_size: int = 512 * 1024,
+    max_retries: int = 8,
+    timeout: int = 60,
+) -> Path:
+    """Parallel HTTP Range downloader using os.pwrite and a JSON state file for resume."""
+    state_path = archive_path.with_suffix(archive_path.suffix + ".state.json")
+    num_parts = (remote_total + part_size - 1) // part_size
+    completed: set[int] = set()
+
+    if state_path.exists():
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        if saved.get("total") == remote_total and saved.get("part_size") == part_size:
+            completed = set(int(i) for i in saved.get("completed", []))
+    elif archive_path.exists():
+        # Preserve contiguous prefix already downloaded by a single-stream run
+        existing = archive_path.stat().st_size
+        if existing == remote_total:
+            return archive_path
+        if existing > remote_total:
+            archive_path.unlink()
+            existing = 0
+        completed = set(range(existing // part_size))
+
+    fd = os.open(str(archive_path), os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        os.ftruncate(fd, remote_total)
+        done_bytes = sum(
+            min(part_size, remote_total - idx * part_size) for idx in completed
+        )
+        pending = [i for i in range(num_parts) if i not in completed]
+        if not pending:
+            state_path.unlink(missing_ok=True)
+            return archive_path
+
+        lock = threading.Lock()
+        pbar = (
+            tqdm(
+                total=remote_total,
+                initial=done_bytes,
+                unit="B",
+                unit_scale=True,
+                desc=f"Downloading HiFi-TTS ({connections}x)",
+            )
+            if show_progress
+            else None
+        )
+
+        def _save_state() -> None:
+            tmp = state_path.with_suffix(".tmp")
+            payload = {
+                "total": remote_total,
+                "part_size": part_size,
+                "completed": sorted(completed),
+            }
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, state_path)
+
+        def _fetch_part(part_idx: int) -> None:
+            start = part_idx * part_size
+            end = min(remote_total - 1, start + part_size - 1)
+            expected = end - start + 1
+            for attempt in range(max_retries):
+                offset = start
+                written = 0
+                try:
+                    req = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end}"})
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        if getattr(resp, "status", 200) != 206:
+                            raise RuntimeError("Server did not honor Range request")
+                        while True:
+                            buf = resp.read(read_size)
+                            if not buf:
+                                break
+                            os.pwrite(fd, buf, offset)
+                            n = len(buf)
+                            offset += n
+                            written += n
+                            if pbar is not None:
+                                with lock:
+                                    pbar.update(n)
+                    if written != expected:
+                        raise OSError(f"Short read on part {part_idx}: {written}/{expected}")
+                    with lock:
+                        completed.add(part_idx)
+                        _save_state()
+                    return
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    if pbar is not None and written > 0:
+                        with lock:
+                            pbar.update(-written)
+                    if attempt + 1 >= max_retries:
+                        raise
+                    time.sleep(min(20, 2**attempt))
+
+        try:
+            with ThreadPoolExecutor(max_workers=connections) as ex:
+                futures = [ex.submit(_fetch_part, idx) for idx in pending]
+                for fut in as_completed(futures):
+                    fut.result()
+        finally:
+            if pbar is not None:
+                pbar.close()
+    finally:
+        os.close(fd)
+
+    state_path.unlink(missing_ok=True)
+    return archive_path
+
+
 def download_hifitts(
     archive_dir: Path,
     url: str = HIFITTS_URL,
@@ -57,11 +175,23 @@ def download_hifitts(
     chunk_size: int = 1024 * 1024,
     max_retries: int = 8,
     timeout: int = 60,
+    connections: int = 1,
 ) -> Path:
     """Download HiFi-TTS tar.gz with HTTP Range resume support."""
     archive_dir.mkdir(parents=True, exist_ok=True)
     archive_path = archive_dir / HIFITTS_ARCHIVE_NAME
     remote_total = _remote_content_length(url, timeout=timeout)
+
+    if connections > 1 and remote_total is not None and hasattr(os, "pwrite"):
+        return _download_hifitts_parallel(
+            archive_path=archive_path,
+            url=url,
+            remote_total=remote_total,
+            connections=connections,
+            show_progress=show_progress,
+            max_retries=max_retries,
+            timeout=timeout,
+        )
 
     for attempt in range(max_retries):
         existing = archive_path.stat().st_size if archive_path.exists() else 0

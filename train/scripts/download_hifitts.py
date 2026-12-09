@@ -20,6 +20,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Download and extract HiFi-TTS.")
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument("--url", default=HIFITTS_URL, help="Archive URL.")
+    parser.add_argument(
+        "--connections",
+        type=int,
+        default=8,
+        help="Number of parallel HTTP Range connections (default: 8).",
+    )
     parser.add_argument("--skip-extract", action="store_true", help="Download archive only.")
     parser.add_argument(
         "--extract-only",
@@ -50,7 +56,11 @@ def main() -> int:
         if not archive_path.exists():
             raise FileNotFoundError(f"Archive not found: {archive_path}")
     else:
-        archive_path = download_hifitts(archive_dir=archive_dir, url=args.url)
+        archive_path = download_hifitts(
+            archive_dir=archive_dir,
+            url=args.url,
+            connections=args.connections,
+        )
 
     if not args.skip_extract:
         extract_hifitts_archive(
