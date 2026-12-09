@@ -24,7 +24,7 @@ data:
     hifitts: manifests/hifitts/all/dev.jsonl
   val_samples_per_manifest: 8
   segment_samples: 38400
-  batch_size: 16
+  batch_size: 12
   num_workers: 4
 
 loss:
