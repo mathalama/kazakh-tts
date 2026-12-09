@@ -5,8 +5,6 @@ from __future__ import annotations
 import json
 import math
 import random
-import re
-import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
@@ -19,8 +17,7 @@ from scipy.signal import resample_poly
 from tqdm import tqdm
 
 from ktts.data.analyze import RawEntry, discover_kazakhtts2
-
-WHITESPACE_RE = re.compile(r"\s+")
+from ktts.data.text import KAZAKH_LETTERS, PUNCT, clean_raw_text, normalize_text
 
 
 @dataclass(frozen=True)
@@ -87,6 +84,13 @@ class Alphabet:
         return cls(tokens=payload["tokens"], counts=payload.get("counts", {}))
 
     @classmethod
+    def default(cls, counts: dict[str, int] | None = None) -> Alphabet:
+        chars = [" ", *KAZAKH_LETTERS, *PUNCT]
+        tokens = [cls.PAD_TOKEN, cls.UNK_TOKEN, *chars]
+        token_counts = {ch: int(counts.get(ch, 0)) if counts else 0 for ch in chars}
+        return cls(tokens=tokens, counts=token_counts)
+
+    @classmethod
     def from_texts(cls, texts: list[str], min_count: int = 1) -> Alphabet:
         counter: Counter[str] = Counter()
         for t in texts:
@@ -95,13 +99,6 @@ class Alphabet:
         tokens = [cls.PAD_TOKEN, cls.UNK_TOKEN, *chars]
         counts = {ch: counter[ch] for ch in chars}
         return cls(tokens=tokens, counts=counts)
-
-
-def clean_text(text: str) -> str:
-    """Minimal Unicode NFC normalization and whitespace cleanup."""
-    text = unicodedata.normalize("NFC", text)
-    text = WHITESPACE_RE.sub(" ", text).strip()
-    return text
 
 
 def resample_audio(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
@@ -187,12 +184,13 @@ def _process_one(
         return None, "missing_text", False
 
     try:
-        raw_text = entry.text_path.read_text(encoding="utf-8")
+        raw_content = entry.text_path.read_text(encoding="utf-8")
     except Exception:
         return None, "text_read_error", False
-    text = clean_text(raw_text)
-    if not text:
-        return None, "empty_text", False
+    text, drop_reason = normalize_text(raw_content)
+    if text is None:
+        return None, drop_reason or "empty_text", False
+    raw_text = clean_raw_text(raw_content)
 
     try:
         audio, orig_sr = sf.read(str(entry.audio_path), dtype="float32", always_2d=False)
@@ -241,7 +239,9 @@ def _process_one(
         "sample_rate": cfg.target_sr,
         "num_samples": int(len(audio)),
         "duration": round(duration, 4),
+        "raw_text": raw_text,
         "text": text,
+        "peak_limited": peak_limited,
     }
     return record, None, peak_limited
 
@@ -313,14 +313,16 @@ def prepare_kazakhtts2(
 
     processed: list[dict[str, Any]] = []
     drop_counts: Counter[str] = Counter()
+    drop_by_speaker: dict[str, Counter[str]] = defaultdict(Counter)
     peak_limited_count = 0
-    for rec, drop_reason, peak_limited in outcomes:
+    for entry, (rec, drop_reason, peak_limited) in zip(entries, outcomes, strict=True):
         if rec is not None:
             processed.append(rec)
             if peak_limited:
                 peak_limited_count += 1
         elif drop_reason is not None:
             drop_counts[drop_reason] += 1
+            drop_by_speaker[entry.speaker][drop_reason] += 1
 
     by_speaker: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in processed:
@@ -358,7 +360,10 @@ def prepare_kazakhtts2(
     write_jsonl(all_val, all_dir / "val.jsonl")
     write_jsonl(all_test, all_dir / "test.jsonl")
 
-    alphabet = Alphabet.from_texts([r["text"] for r in all_train] or [r["text"] for r in processed])
+    train_char_counts: Counter[str] = Counter()
+    for r in all_train or processed:
+        train_char_counts.update(r["text"])
+    alphabet = Alphabet.default(counts=dict(train_char_counts))
     alphabet_path = manifests_dir / "alphabet.json"
     alphabet.save(alphabet_path)
 
@@ -368,6 +373,9 @@ def prepare_kazakhtts2(
         "kept_entries": len(processed),
         "dropped_entries": len(entries) - len(processed),
         "dropped_by_reason": dict(sorted(drop_counts.items())),
+        "dropped_by_speaker": {
+            spk: dict(sorted(counts.items())) for spk, counts in sorted(drop_by_speaker.items())
+        },
         "peak_limited_entries": peak_limited_count,
         "total_hours": round(sum(r["duration"] for r in processed) / 3600.0, 4),
         "alphabet_size": len(alphabet.tokens),

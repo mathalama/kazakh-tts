@@ -14,8 +14,10 @@ import numpy as np
 import soundfile as sf
 from tqdm import tqdm
 
+from ktts.data.text import KAZAKH_LETTERS
+
 # Standard Kazakh Cyrillic alphabet (lowercase) + space + common punctuation
-KAZAKH_LOWER = set("аәбвгғдеёжзийкқлмнңоөпрстуұүфхһцчшщъыіьэюя")
+KAZAKH_LOWER = set(KAZAKH_LETTERS)
 COMMON_PUNCT = set(" .,!?;:-–—\"'«»()…")
 
 DURATION_BUCKETS: list[tuple[str, float, float]] = [
