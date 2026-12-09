@@ -1,4 +1,4 @@
-"""Preprocess KazakhTTS2: resample to 24 kHz, trim silence, normalize loudness, split manifests, build alphabet."""
+"""Preprocess KazakhTTS2: 24 kHz resample, trim, loudness norm, manifests, and alphabet."""
 
 from __future__ import annotations
 
@@ -155,56 +155,69 @@ def normalize_loudness(
     audio: np.ndarray,
     target_dbfs: float = -20.0,
     peak_ceiling_dbfs: float = -1.0,
-) -> np.ndarray:
-    """RMS-normalize audio to target_dbfs while respecting peak_ceiling_dbfs."""
+) -> tuple[np.ndarray, bool]:
+    """RMS-normalize audio to target_dbfs while respecting peak_ceiling_dbfs.
+
+    Returns (normalized_audio, peak_limited).
+    """
     if audio.size == 0:
-        return audio
+        return audio, False
     rms = float(np.sqrt(np.mean(np.square(audio.astype(np.float64)))))
     if rms <= 1e-12:
-        return audio.astype(np.float32, copy=False)
+        return audio.astype(np.float32, copy=False), False
 
     target_rms = 10.0 ** (target_dbfs / 20.0)
     gain = target_rms / rms
     peak_ceiling = 10.0 ** (peak_ceiling_dbfs / 20.0)
     peak = float(np.max(np.abs(audio)))
+    peak_limited = False
     if peak * gain > peak_ceiling:
         gain = peak_ceiling / peak
-    return (audio * gain).astype(np.float32)
+        peak_limited = True
+    return (audio * gain).astype(np.float32), peak_limited
 
 
-def _process_one(task: tuple[RawEntry, Path, Path | None, PrepareConfig]) -> dict[str, Any] | None:
+def _process_one(
+    task: tuple[RawEntry, Path, Path | None, PrepareConfig],
+) -> tuple[dict[str, Any] | None, str | None, bool]:
     entry, out_audio_dir, rel_base, cfg = task
-    if entry.audio_path is None or entry.text_path is None:
-        return None
+    if entry.audio_path is None:
+        return None, "missing_audio", False
+    if entry.text_path is None:
+        return None, "missing_text", False
 
     try:
         raw_text = entry.text_path.read_text(encoding="utf-8")
     except Exception:
-        return None
+        return None, "text_read_error", False
     text = clean_text(raw_text)
     if not text:
-        return None
+        return None, "empty_text", False
 
     try:
         audio, orig_sr = sf.read(str(entry.audio_path), dtype="float32", always_2d=False)
     except Exception:
-        return None
+        return None, "audio_read_error", False
 
-    if audio.size == 0 or not np.isfinite(audio).all():
-        return None
+    if audio.size == 0:
+        return None, "empty_audio", False
+    if not np.isfinite(audio).all():
+        return None, "non_finite_audio", False
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
 
     audio = resample_audio(audio, orig_sr, cfg.target_sr)
     audio = trim_silence(audio, cfg.target_sr, top_db=cfg.top_db, pad_ms=cfg.pad_ms)
     if audio.size == 0:
-        return None
+        return None, "silent_audio", False
 
     duration = len(audio) / cfg.target_sr
-    if duration < cfg.min_duration_sec or duration > cfg.max_duration_sec:
-        return None
+    if duration < cfg.min_duration_sec:
+        return None, "too_short", False
+    if duration > cfg.max_duration_sec:
+        return None, "too_long", False
 
-    audio = normalize_loudness(
+    audio, peak_limited = normalize_loudness(
         audio,
         target_dbfs=cfg.target_dbfs,
         peak_ceiling_dbfs=cfg.peak_ceiling_dbfs,
@@ -220,7 +233,7 @@ def _process_one(task: tuple[RawEntry, Path, Path | None, PrepareConfig]) -> dic
         if rel_base is not None and wav_path.is_relative_to(rel_base)
         else str(wav_path)
     )
-    return {
+    record = {
         "utt_id": entry.utt_id,
         "speaker": entry.speaker,
         "domain": entry.domain,
@@ -230,6 +243,7 @@ def _process_one(task: tuple[RawEntry, Path, Path | None, PrepareConfig]) -> dic
         "duration": round(duration, 4),
         "text": text,
     }
+    return record, None, peak_limited
 
 
 def split_speaker_records(
@@ -290,12 +304,23 @@ def prepare_kazakhtts2(
             it = ex.map(_process_one, tasks, chunksize=16)
             if show_progress:
                 it = tqdm(it, total=len(tasks), desc="Preparing KazakhTTS2")
-            processed = [r for r in it if r is not None]
+            outcomes = list(it)
     else:
         it = (_process_one(t) for t in tasks)
         if show_progress:
             it = tqdm(it, total=len(tasks), desc="Preparing KazakhTTS2")
-        processed = [r for r in it if r is not None]
+        outcomes = list(it)
+
+    processed: list[dict[str, Any]] = []
+    drop_counts: Counter[str] = Counter()
+    peak_limited_count = 0
+    for rec, drop_reason, peak_limited in outcomes:
+        if rec is not None:
+            processed.append(rec)
+            if peak_limited:
+                peak_limited_count += 1
+        elif drop_reason is not None:
+            drop_counts[drop_reason] += 1
 
     by_speaker: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for rec in processed:
@@ -342,6 +367,8 @@ def prepare_kazakhtts2(
         "raw_entries": len(entries),
         "kept_entries": len(processed),
         "dropped_entries": len(entries) - len(processed),
+        "dropped_by_reason": dict(sorted(drop_counts.items())),
+        "peak_limited_entries": peak_limited_count,
         "total_hours": round(sum(r["duration"] for r in processed) / 3600.0, 4),
         "alphabet_size": len(alphabet.tokens),
         "alphabet_path": str(alphabet_path),

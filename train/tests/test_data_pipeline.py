@@ -12,7 +12,7 @@ import soundfile as sf
 from ktts.data.analyze import analyze_kazakhtts2, discover_kazakhtts2, save_report
 from ktts.data.dataset import AudioSegmentDataset, UtteranceDataset, load_manifest
 from ktts.data.download import extract_multipart_targz
-from ktts.data.prepare import Alphabet, PrepareConfig, prepare_kazakhtts2
+from ktts.data.prepare import Alphabet, PrepareConfig, normalize_loudness, prepare_kazakhtts2
 
 
 def _make_sine_with_silence(
@@ -76,8 +76,10 @@ def test_extract_multipart_targz(tmp_path: Path) -> None:
     part_b.write_bytes(raw_bytes[mid:])
 
     out_dir = tmp_path / "extracted"
-    extract_multipart_targz([part_a, part_b], out_dir, show_progress=False)
+    extract_multipart_targz([part_a, part_b], out_dir, show_progress=False, delete_archives=True)
     assert (out_dir / "nested" / "sample.txt").read_text(encoding="utf-8") == "hello kazakh tts"
+    assert not part_a.exists()
+    assert not part_b.exists()
 
 
 def test_analyze_kazakhtts2(tmp_path: Path) -> None:
@@ -116,6 +118,8 @@ def test_prepare_and_datasets(tmp_path: Path) -> None:
     )
     assert summary["kept_entries"] == 12
     assert summary["dropped_entries"] == 2
+    assert summary["dropped_by_reason"] == {"empty_text": 1, "missing_text": 1}
+    assert summary["peak_limited_entries"] == 0
 
     alphabet = Alphabet.load(manifests_dir / "alphabet.json")
     encoded = alphabet.encode("Сәлем")
@@ -132,7 +136,9 @@ def test_prepare_and_datasets(tmp_path: Path) -> None:
     # Silence was trimmed from ~1.7s down to ~1.3s
     assert all(1.1 <= r["duration"] <= 1.45 for r in train_recs)
 
-    seg_ds = AudioSegmentDataset(f1_train, segment_samples=24000, data_root=tmp_path, random_crop=True)
+    seg_ds = AudioSegmentDataset(
+        f1_train, segment_samples=24000, data_root=tmp_path, random_crop=True
+    )
     seg_item = seg_ds[0]
     assert seg_item["audio"].shape == (24000,)
     assert seg_item["sample_rate"] == 24000
@@ -141,3 +147,12 @@ def test_prepare_and_datasets(tmp_path: Path) -> None:
     utt_item = utt_ds[0]
     assert utt_item["audio"].ndim == 1
     assert len(utt_item["token_ids"]) == len(utt_item["text"])
+
+
+def test_normalize_loudness_peak_limited() -> None:
+    # Spiky signal: very low RMS, high crest factor -> hits peak ceiling
+    wav = np.zeros(24000, dtype=np.float32)
+    wav[1000] = 0.5
+    normed, limited = normalize_loudness(wav, target_dbfs=-20.0, peak_ceiling_dbfs=-1.0)
+    assert limited is True
+    assert np.isclose(np.max(np.abs(normed)), 10.0 ** (-1.0 / 20.0), atol=1e-4)

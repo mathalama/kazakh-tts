@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import tarfile
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Iterable, Sequence
 
 from huggingface_hub import hf_hub_download, list_repo_files
 from tqdm import tqdm
@@ -70,15 +71,13 @@ def download_kazakhtts2_parts(
     part_names = list(parts) if parts is not None else list_kazakhtts2_parts(repo_id)
 
     # Also grab README.md for license / citation reference
-    try:
+    with contextlib.suppress(Exception):
         hf_hub_download(
             repo_id=repo_id,
             repo_type="dataset",
             filename="README.md",
             local_dir=str(archive_dir),
         )
-    except Exception:
-        pass
 
     local_paths: list[Path] = []
     for filename in part_names:
@@ -105,6 +104,7 @@ def extract_multipart_targz(
     part_paths: Sequence[Path],
     extract_dir: Path,
     show_progress: bool = True,
+    delete_archives: bool = False,
 ) -> Path:
     """Stream-extract split .tar.gz.part* files into extract_dir."""
     extract_dir.mkdir(parents=True, exist_ok=True)
@@ -123,4 +123,8 @@ def extract_multipart_targz(
     finally:
         if pbar is not None:
             pbar.close()
+
+    if delete_archives:
+        for p in part_paths:
+            p.unlink(missing_ok=True)
     return extract_dir

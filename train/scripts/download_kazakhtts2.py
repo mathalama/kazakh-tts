@@ -18,8 +18,20 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument("--repo-id", default=HF_REPO_ID, help="Hugging Face dataset repo.")
     parser.add_argument("--skip-extract", action="store_true", help="Download archive parts only.")
-    parser.add_argument("--extract-only", action="store_true", help="Extract already downloaded parts.")
+    parser.add_argument(
+        "--extract-only",
+        action="store_true",
+        help="Extract already downloaded parts.",
+    )
+    parser.add_argument(
+        "--delete-archives",
+        action="store_true",
+        help="Delete .part* archive files after successful extraction.",
+    )
     args = parser.parse_args()
+
+    if args.skip_extract and args.delete_archives:
+        parser.error("--delete-archives cannot be used with --skip-extract")
 
     paths = get_data_paths(args.data_dir)
     archive_dir = paths.kazakhtts2_archives
@@ -33,8 +45,14 @@ def main() -> int:
         part_paths = download_kazakhtts2_parts(archive_dir=archive_dir, repo_id=args.repo_id)
 
     if not args.skip_extract:
-        extract_multipart_targz(part_paths=part_paths, extract_dir=extract_dir)
+        extract_multipart_targz(
+            part_paths=part_paths,
+            extract_dir=extract_dir,
+            delete_archives=args.delete_archives,
+        )
         print(f"Extracted KazakhTTS2 to {extract_dir}")
+        if args.delete_archives:
+            print(f"Deleted {len(part_paths)} archive parts.")
     else:
         print(f"Downloaded {len(part_paths)} archive parts to {archive_dir}")
 

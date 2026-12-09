@@ -14,7 +14,9 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument("--raw-dir", type=Path, default=None, help="Explicit raw KazakhTTS2 dir.")
     parser.add_argument("--processed-dir", type=Path, default=None, help="Output wav directory.")
-    parser.add_argument("--manifests-dir", type=Path, default=None, help="Output manifests directory.")
+    parser.add_argument(
+        "--manifests-dir", type=Path, default=None, help="Output manifests directory."
+    )
     parser.add_argument("--target-sr", type=int, default=24000)
     parser.add_argument("--top-db", type=float, default=40.0)
     parser.add_argument("--pad-ms", type=float, default=50.0)
@@ -27,7 +29,11 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
 
-    if args.raw_dir is not None and args.processed_dir is not None and args.manifests_dir is not None:
+    if (
+        args.raw_dir is not None
+        and args.processed_dir is not None
+        and args.manifests_dir is not None
+    ):
         raw_dir = args.raw_dir.expanduser().resolve()
         processed_dir = args.processed_dir.expanduser().resolve()
         manifests_dir = args.manifests_dir.expanduser().resolve()
@@ -68,8 +74,12 @@ def main() -> int:
     )
     print(
         f"Prepared {summary['kept_entries']}/{summary['raw_entries']} utterances "
-        f"({summary['total_hours']:.2f} h), alphabet size={summary['alphabet_size']}"
+        f"({summary['total_hours']:.2f} h), alphabet size={summary['alphabet_size']}, "
+        f"peak_limited={summary['peak_limited_entries']}"
     )
+    if summary["dropped_by_reason"]:
+        reasons = ", ".join(f"{k}={v}" for k, v in summary["dropped_by_reason"].items())
+        print(f"Dropped ({summary['dropped_entries']}): {reasons}")
     print(f"Manifests: {manifests_dir}")
     return 0
 
