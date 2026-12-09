@@ -39,6 +39,7 @@ def _build_synthetic_kazakhtts2(root: Path) -> Path:
         "Бұл сынақ сөйлемі №1.",
         "Алматы мен Астана қалалары.",
         "Кітап оқу пайдалы іс.",
+        "Қазақ тілі өте бай.",
     ]
     for spk in ("F1", "F2"):
         audio_dir = base / spk / "News" / "Audio"
@@ -50,12 +51,14 @@ def _build_synthetic_kazakhtts2(root: Path) -> Path:
             sf.write(str(audio_dir / f"utt_{i:03d}.wav"), wav, 22050, subtype="PCM_16")
             (txt_dir / f"utt_{i:03d}.txt").write_text(txt, encoding="utf-8")
 
-    # Add a couple of defective entries under F1
+    # Add defective entries under F1
     f1_audio = base / "F1" / "News" / "Audio"
     f1_txt = base / "F1" / "News" / "Transcripts"
     sf.write(str(f1_audio / "orphan.wav"), _make_sine_with_silence(), 22050, subtype="PCM_16")
     (f1_txt / "empty_txt.txt").write_text("   ", encoding="utf-8")
     sf.write(str(f1_audio / "empty_txt.wav"), _make_sine_with_silence(), 22050, subtype="PCM_16")
+    (f1_txt / "disfluency.txt").write_text("Кіші (көк) көкбұлақ.", encoding="utf-8")
+    sf.write(str(f1_audio / "disfluency.wav"), _make_sine_with_silence(), 22050, subtype="PCM_16")
     (base / "LICENSE.txt").write_text("CC-BY-4.0", encoding="utf-8")
     return root
 
@@ -85,10 +88,10 @@ def test_extract_multipart_targz(tmp_path: Path) -> None:
 def test_analyze_kazakhtts2(tmp_path: Path) -> None:
     raw_root = _build_synthetic_kazakhtts2(tmp_path / "raw")
     entries = discover_kazakhtts2(raw_root)
-    assert len(entries) == 14
+    assert len(entries) == 17
 
     report = analyze_kazakhtts2(raw_root, workers=1, show_progress=False)
-    assert report["valid_pairs"] == 12
+    assert report["valid_pairs"] == 15
     assert set(report["speakers"].keys()) == {"F1", "F2"}
     assert report["issues"]["counts"]["missing_text"] == 1
     assert report["issues"]["counts"]["empty_text"] == 1
@@ -117,13 +120,25 @@ def test_prepare_and_datasets(tmp_path: Path) -> None:
         show_progress=False,
     )
     assert summary["kept_entries"] == 12
-    assert summary["dropped_entries"] == 2
-    assert summary["dropped_by_reason"] == {"empty_text": 1, "missing_text": 1}
+    assert summary["dropped_entries"] == 5
+    assert summary["dropped_by_reason"] == {
+        "bad_chars": 2,
+        "disfluency": 1,
+        "empty_text": 1,
+        "missing_text": 1,
+    }
+    assert summary["dropped_by_speaker"] == {
+        "F1": {"bad_chars": 1, "disfluency": 1, "empty_text": 1, "missing_text": 1},
+        "F2": {"bad_chars": 1},
+    }
     assert summary["peak_limited_entries"] == 0
+    assert summary["alphabet_size"] == 52
 
     alphabet = Alphabet.load(manifests_dir / "alphabet.json")
-    encoded = alphabet.encode("Сәлем")
-    assert alphabet.decode(encoded) == "Сәлем"
+    assert len(alphabet.tokens) == 52
+    encoded = alphabet.encode("сәлем")
+    assert alphabet.unk_id not in encoded
+    assert alphabet.decode(encoded) == "сәлем"
 
     f1_train = manifests_dir / "F1" / "train.jsonl"
     f1_val = manifests_dir / "F1" / "val.jsonl"
@@ -133,6 +148,7 @@ def test_prepare_and_datasets(tmp_path: Path) -> None:
     test_recs = load_manifest(f1_test)
     assert len(train_recs) == 4 and len(val_recs) == 1 and len(test_recs) == 1
     assert all(r["sample_rate"] == 24000 for r in train_recs)
+    assert all("raw_text" in r and isinstance(r["peak_limited"], bool) for r in train_recs)
     # Silence was trimmed from ~1.7s down to ~1.3s
     assert all(1.1 <= r["duration"] <= 1.45 for r in train_recs)
 
