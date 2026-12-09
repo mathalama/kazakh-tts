@@ -1,1 +1,34 @@
 notes/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+
+# Data, checkpoints, logs, artifacts
+/data/
+/runs/
+/checkpoints/
+/logs/
+/tb_logs/
+train/data/
+train/runs/
+train/checkpoints/
+train/logs/
+train/tb_logs/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.wav
+*.flac
+*.tar.gz
+*.tar.gz.part*
+
