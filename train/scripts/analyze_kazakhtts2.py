@@ -19,7 +19,9 @@ def main() -> int:
 
     if args.raw_dir is not None:
         raw_dir = args.raw_dir.expanduser().resolve()
-        out_dir = args.out_dir.expanduser().resolve() if args.out_dir else raw_dir.parent / "reports"
+        out_dir = (
+            args.out_dir.expanduser().resolve() if args.out_dir else raw_dir.parent / "reports"
+        )
     else:
         paths = get_data_paths(args.data_dir)
         raw_dir = paths.kazakhtts2_raw

@@ -42,10 +42,10 @@ def compute_cer(references: Sequence[str], hypotheses: Sequence[str]) -> float:
     norm_refs = [normalize_for_cer(r) for r in references]
     norm_hyps = [normalize_for_cer(h) for h in hypotheses]
     # Filter out pairs where reference is empty after normalization
-    pairs = [(r, h) for r, h in zip(norm_refs, norm_hyps) if r]
+    pairs = [(r, h) for r, h in zip(norm_refs, norm_hyps, strict=True) if r]
     if not pairs:
         return 0.0
-    r_list, h_list = zip(*pairs)
+    r_list, h_list = zip(*pairs, strict=True)
     return float(jiwer.cer(list(r_list), list(h_list)))
 
 
@@ -157,7 +157,7 @@ def evaluate_manifest_cer(
 
     overall_cer = compute_cer(references, hypotheses)
     details = []
-    for uid, ref, hyp in zip(utt_ids, references, hypotheses):
+    for uid, ref, hyp in zip(utt_ids, references, hypotheses, strict=True):
         details.append(
             {
                 "utt_id": uid,

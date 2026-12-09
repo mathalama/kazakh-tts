@@ -12,7 +12,9 @@ from ktts.paths import get_data_dir
 def main() -> int:
     parser = argparse.ArgumentParser(description="Compute CER with Kazakh Whisper.")
     parser.add_argument("--manifest", type=Path, required=True, help="Path to JSONL manifest.")
-    parser.add_argument("--data-dir", type=Path, default=None, help="Root for relative audio paths.")
+    parser.add_argument(
+        "--data-dir", type=Path, default=None, help="Root for relative audio paths."
+    )
     parser.add_argument(
         "--audio-dir",
         type=Path,

@@ -14,8 +14,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Collect listening comparison samples.")
     parser.add_argument("--ref-dir", type=Path, default=None, help="Reference wav directory.")
     parser.add_argument("--est-dir", type=Path, required=True, help="Reconstructed wav directory.")
-    parser.add_argument("--manifest", type=Path, default=None, help="Optional manifest for text & ref paths.")
-    parser.add_argument("--data-dir", type=Path, default=None, help="Root for relative manifest paths.")
+    parser.add_argument(
+        "--manifest", type=Path, default=None, help="Optional manifest for text & ref paths."
+    )
+    parser.add_argument(
+        "--data-dir", type=Path, default=None, help="Root for relative manifest paths."
+    )
     parser.add_argument("--out-dir", type=Path, required=True, help="Output folder for listening.")
     parser.add_argument("--limit", type=int, default=20, help="Max pairs to copy (0 = all).")
     parser.add_argument("--shuffle", action="store_true")
@@ -40,7 +44,10 @@ def main() -> int:
             if not est_p.exists():
                 continue
             raw_ref = Path(rec["audio_path"])
-            ref_p = raw_ref if raw_ref.is_absolute() else (data_root / raw_ref if data_root else raw_ref)
+            if raw_ref.is_absolute():
+                ref_p = raw_ref
+            else:
+                ref_p = data_root / raw_ref if data_root else raw_ref
             if ref_p.exists():
                 pairs.append(
                     SamplePair(

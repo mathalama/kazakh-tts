@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import unicodedata
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -275,7 +274,8 @@ def analyze_kazakhtts2(
             fmt_key = f"{r['samplerate']}Hz/{r['subtype']}/{r['channels']}ch"
             audio_formats[fmt_key] += 1
 
-        if "duration" in r and not any(i.startswith("audio_") or i == "empty_audio" for i in issues):
+        audio_ok = not any(i.startswith("audio_") or i == "empty_audio" for i in issues)
+        if "duration" in r and audio_ok:
             dur = float(r["duration"])
             all_durations.append(dur)
             speaker_durs[spk].append(dur)
@@ -393,8 +393,10 @@ def format_report_markdown(report: dict[str, Any]) -> str:
         "",
         "## Edge Silence (ms)",
         "",
-        f"- Leading: p50={lead.get('p50', 0):.1f}, p90={lead.get('p90', 0):.1f}, max={lead.get('max', 0):.1f}",
-        f"- Trailing: p50={trail.get('p50', 0):.1f}, p90={trail.get('p90', 0):.1f}, max={trail.get('max', 0):.1f}",
+        f"- Leading: p50={lead.get('p50', 0):.1f}, "
+        f"p90={lead.get('p90', 0):.1f}, max={lead.get('max', 0):.1f}",
+        f"- Trailing: p50={trail.get('p50', 0):.1f}, "
+        f"p90={trail.get('p90', 0):.1f}, max={trail.get('max', 0):.1f}",
     ]
 
     lines += ["", "## Issues", ""]
@@ -432,7 +434,9 @@ def format_report_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_report(report: dict[str, Any], out_dir: Path, name: str = "kazakhtts2_analysis") -> tuple[Path, Path]:
+def save_report(
+    report: dict[str, Any], out_dir: Path, name: str = "kazakhtts2_analysis"
+) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / f"{name}.json"
     md_path = out_dir / f"{name}.md"

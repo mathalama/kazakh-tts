@@ -38,10 +38,7 @@ class ExperimentLogger:
         sample_rate: int,
         step: int,
     ) -> None:
-        if isinstance(wav, np.ndarray):
-            tensor = torch.from_numpy(wav)
-        else:
-            tensor = wav.detach().cpu()
+        tensor = torch.from_numpy(wav) if isinstance(wav, np.ndarray) else wav.detach().cpu()
         tensor = tensor.float().flatten().unsqueeze(0)
         tensor = torch.clamp(tensor, -1.0, 1.0)
         self.writer.add_audio(tag, tensor, global_step=step, sample_rate=sample_rate)
