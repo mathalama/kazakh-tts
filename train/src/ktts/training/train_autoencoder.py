@@ -16,7 +16,7 @@ import yaml
 from torch.utils.data import ConcatDataset, DataLoader
 
 from ktts.data.dataset import AudioSegmentDataset, load_manifest
-from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig
+from ktts.models.autoencoder import AudioAutoencoder, AudioEncoder, AutoencoderConfig
 from ktts.models.discriminators import MultiDiscriminator
 from ktts.models.losses import (
     MultiResolutionMelLoss,
@@ -189,15 +189,25 @@ def train_step_autoencoder(
     grad_clip_gen: float = 1000.0,
     grad_clip_disc: float = 10.0,
     use_bf16: bool = False,
+    freeze_encoder: bool = False,
 ) -> dict[str, float]:
     """Run one generator (+ optional discriminator) optimization step."""
     device_type = wav.device.type
     amp_enabled = bool(use_bf16 and device_type == "cuda")
     use_disc = step >= disc_start_step
 
+    if freeze_encoder:
+        autoencoder.encoder.requires_grad_(False)
+
     # Forward generator
     with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-        recon, mean, logvar = autoencoder(wav)
+        if freeze_encoder:
+            with torch.no_grad():
+                mean, logvar = autoencoder.encode(wav)
+            z = autoencoder.reparameterize(mean, logvar)
+            recon = autoencoder.decode(z)
+        else:
+            recon, mean, logvar = autoencoder(wav)
 
     wav_d, recon_d = crop_disc_pair(wav, recon, disc_segment_samples) if use_disc else (wav, recon)
 
@@ -341,12 +351,18 @@ def save_ae_checkpoint(
     step: int,
     best_metric: float | None = None,
     is_best: bool = False,
+    encoder_frozen: bool = False,
+    encoder_frozen_since_step: int | None = None,
 ) -> Path:
     extra = {
         "model_config": asdict(autoencoder.cfg),
         "discriminator": discriminator.state_dict(),
         "opt_disc": opt_d.state_dict(),
         "sched_disc": sched_d.state_dict(),
+        "encoder_frozen": bool(encoder_frozen),
+        "encoder_frozen_since_step": (
+            int(encoder_frozen_since_step) if encoder_frozen_since_step is not None else None
+        ),
     }
     return ckpt_mgr.save(
         model=autoencoder,
@@ -370,6 +386,7 @@ def load_ae_checkpoint(
     path: Path | None = None,
     map_location: str | torch.device = "cpu",
     restore_rng: bool = True,
+    extra_out: dict[str, Any] | None = None,
 ) -> tuple[int, float | None]:
     state = ckpt_mgr.load(
         model=autoencoder,
@@ -386,7 +403,74 @@ def load_ae_checkpoint(
             opt_d.load_state_dict(state.extra["opt_disc"])
         if sched_d is not None and "sched_disc" in state.extra:
             sched_d.load_state_dict(state.extra["sched_disc"])
+    if extra_out is not None:
+        extra_out.clear()
+        extra_out.update(state.extra)
     return state.step, state.best_metric
+
+
+def export_encoder_checkpoint(
+    checkpoint_path: Path,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Extract only the encoder weights, model config, and freeze metadata from a checkpoint."""
+    payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    extra = payload.get("extra", {})
+    if "model_config" not in extra:
+        raise ValueError(f"Checkpoint {checkpoint_path} does not contain extra.model_config")
+    model_state = payload.get("model", {})
+    encoder_state = {
+        k.removeprefix("encoder."): v for k, v in model_state.items() if k.startswith("encoder.")
+    }
+    if not encoder_state:
+        raise ValueError(f"Checkpoint {checkpoint_path} does not contain encoder.* weights")
+
+    step = int(payload.get("step", 0))
+    encoder_frozen = bool(extra.get("encoder_frozen", False))
+    frozen_since = extra.get("encoder_frozen_since_step")
+    if frozen_since is not None:
+        frozen_since = int(frozen_since)
+
+    export_payload = {
+        "encoder": encoder_state,
+        "model_config": extra["model_config"],
+        "step": step,
+        "encoder_frozen": encoder_frozen,
+        "encoder_frozen_since_step": frozen_since,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
+    torch.save(export_payload, tmp_path)
+    tmp_path.replace(output_path)
+
+    return {
+        "output_path": str(output_path),
+        "step": step,
+        "encoder_frozen": encoder_frozen,
+        "encoder_frozen_since_step": frozen_since,
+        "num_tensors": len(encoder_state),
+    }
+
+
+def load_encoder_from_checkpoint(
+    encoder_path: Path,
+    device: str | torch.device = "cpu",
+) -> tuple[AudioEncoder, dict[str, Any]]:
+    """Load an exported AudioEncoder checkpoint for inference."""
+    payload = torch.load(encoder_path, map_location=device, weights_only=False)
+    if "encoder" not in payload or "model_config" not in payload:
+        raise ValueError(f"Exported encoder {encoder_path} missing 'encoder' or 'model_config'")
+    cfg = build_autoencoder_config(payload["model_config"])
+    encoder = AudioEncoder(cfg).to(device)
+    encoder.load_state_dict(payload["encoder"])
+    encoder.eval()
+    meta = {
+        "step": int(payload.get("step", 0)),
+        "encoder_frozen": bool(payload.get("encoder_frozen", False)),
+        "encoder_frozen_since_step": payload.get("encoder_frozen_since_step"),
+        "model_config": payload["model_config"],
+    }
+    return encoder, meta
 
 
 def load_autoencoder_from_checkpoint(
@@ -495,8 +579,10 @@ def train_autoencoder(
         keep_last=int(train_cfg.get("keep_last_checkpoints", 3)),
     )
 
+    freeze_encoder = bool(train_cfg.get("freeze_encoder", False))
     start_step = 0
     best_val_mel: float | None = None
+    loaded_extra: dict[str, Any] = {}
     if resume:
         start_step, best_val_mel = load_ae_checkpoint(
             ckpt_mgr,
@@ -507,8 +593,21 @@ def train_autoencoder(
             sched_g=sched_g,
             sched_d=sched_d,
             map_location=device,
+            extra_out=loaded_extra,
         )
         print(f"Resumed from step {start_step} (best_val_mel={best_val_mel})", flush=True)
+
+    if freeze_encoder:
+        autoencoder.encoder.requires_grad_(False)
+        prev_frozen = bool(loaded_extra.get("encoder_frozen", False))
+        prev_since = loaded_extra.get("encoder_frozen_since_step")
+        if prev_frozen and prev_since is not None:
+            encoder_frozen_since_step: int | None = int(prev_since)
+        else:
+            encoder_frozen_since_step = start_step
+    else:
+        autoencoder.encoder.requires_grad_(True)
+        encoder_frozen_since_step = None
 
     log_interval = int(train_cfg.get("log_interval", 50))
     val_interval = int(train_cfg.get("val_interval", 1000))
@@ -538,6 +637,7 @@ def train_autoencoder(
         f"Autoencoder ({model_cfg.latent_rate_hz} Hz, frame_size={model_cfg.frame_size}): "
         f"enc={enc_params:,}, dec={dec_params:,}, mpd={mpd_params:,}, mrd={mrd_params:,} | "
         f"dataset={len(train_ds):,}, batch={batch_size}, disc_seg={disc_segment_samples}, "
+        f"freeze_enc={freeze_encoder} (since={encoder_frozen_since_step}), "
         f"bf16={use_bf16}, device={device}",
         flush=True,
     )
@@ -583,6 +683,7 @@ def train_autoencoder(
                 grad_clip_gen=grad_clip_gen,
                 grad_clip_disc=grad_clip_disc,
                 use_bf16=use_bf16,
+                freeze_encoder=freeze_encoder,
             )
             sched_g.step()
             sched_d.step()
@@ -653,6 +754,8 @@ def train_autoencoder(
                             step=step,
                             best_metric=best_val_mel,
                             is_best=is_best,
+                            encoder_frozen=freeze_encoder,
+                            encoder_frozen_since_step=encoder_frozen_since_step,
                         )
             elif ckpt_interval > 0 and (step % ckpt_interval == 0 or step == max_steps):
                 save_ae_checkpoint(
@@ -666,6 +769,8 @@ def train_autoencoder(
                     step=step,
                     best_metric=best_val_mel,
                     is_best=False,
+                    encoder_frozen=freeze_encoder,
+                    encoder_frozen_since_step=encoder_frozen_since_step,
                 )
 
     total_elapsed = max(1e-6, time.perf_counter() - run_start_time)
