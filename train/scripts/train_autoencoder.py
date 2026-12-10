@@ -27,6 +27,12 @@ def main() -> int:
         "--disc-start-step", type=int, default=None, help="Override loss.disc_start_step."
     )
     parser.add_argument(
+        "--disc-segment-samples",
+        type=int,
+        default=None,
+        help="Override loss.disc_segment_samples.",
+    )
+    parser.add_argument(
         "--log-interval", type=int, default=None, help="Override training.log_interval."
     )
     parser.add_argument(
@@ -49,6 +55,8 @@ def main() -> int:
         config["data"]["batch_size"] = args.batch_size
     if args.disc_start_step is not None:
         config["loss"]["disc_start_step"] = args.disc_start_step
+    if args.disc_segment_samples is not None:
+        config["loss"]["disc_segment_samples"] = args.disc_segment_samples
     if args.log_interval is not None:
         config["training"]["log_interval"] = args.log_interval
     if args.val_interval is not None:
