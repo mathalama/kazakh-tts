@@ -128,7 +128,7 @@ def main() -> int:
         "--out",
         type=Path,
         default=None,
-        help="Output JSON path (default: KTTS_DATA/reports/latent_stats.json).",
+        help="Output JSON path (default: KTTS_DATA/reports/latent_stats_<run>_step<N>.json).",
     )
     args = parser.parse_args()
 
@@ -153,7 +153,7 @@ def main() -> int:
     out_path = (
         args.out.expanduser().resolve()
         if args.out is not None
-        else paths.reports / "latent_stats.json"
+        else paths.reports / f"latent_stats_{ckpt_path.parent.parent.name}_step{stats['step']}.json"
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
