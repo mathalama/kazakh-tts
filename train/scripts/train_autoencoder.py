@@ -44,6 +44,12 @@ def main() -> int:
         default=None,
         help="Override training.checkpoint_interval.",
     )
+    parser.add_argument(
+        "--freeze-encoder",
+        action="store_true",
+        default=None,
+        help="Freeze encoder weights (train decoder and discriminators only).",
+    )
     args = parser.parse_args()
 
     paths = get_data_paths(args.data_dir)
@@ -63,6 +69,8 @@ def main() -> int:
         config["training"]["val_interval"] = args.val_interval
     if args.checkpoint_interval is not None:
         config["training"]["checkpoint_interval"] = args.checkpoint_interval
+    if args.freeze_encoder:
+        config["training"]["freeze_encoder"] = True
 
     run_dir = paths.runs / args.run_name
     summary = train_autoencoder(
