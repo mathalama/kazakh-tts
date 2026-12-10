@@ -149,6 +149,27 @@ def _load_fixed_val_items(
     return items
 
 
+def crop_disc_pair(
+    real: torch.Tensor,
+    fake: torch.Tensor,
+    segment_samples: int | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract a random aligned window per batch item for discriminator inputs."""
+    if segment_samples is None:
+        return real, fake
+    if segment_samples <= 0:
+        raise ValueError(f"disc_segment_samples must be positive, got {segment_samples}")
+    total_len = real.shape[-1]
+    if segment_samples >= total_len:
+        return real, fake
+
+    batch_size = real.shape[0]
+    max_offset = total_len - segment_samples
+    offsets = torch.randint(0, max_offset + 1, (batch_size,), device=real.device)
+    idx = offsets.unsqueeze(1) + torch.arange(segment_samples, device=real.device).unsqueeze(0)
+    return torch.gather(real, 1, idx), torch.gather(fake, 1, idx)
+
+
 def train_step_autoencoder(
     autoencoder: AudioAutoencoder,
     discriminator: MultiDiscriminator,
@@ -159,6 +180,7 @@ def train_step_autoencoder(
     step: int,
     *,
     disc_start_step: int = 5000,
+    disc_segment_samples: int | None = None,
     mel_weight: float = 45.0,
     gan_weight: float = 1.0,
     fm_weight: float = 1.0,
@@ -177,6 +199,8 @@ def train_step_autoencoder(
     with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
         recon, mean, logvar = autoencoder(wav)
 
+    wav_d, recon_d = crop_disc_pair(wav, recon, disc_segment_samples) if use_disc else (wav, recon)
+
     # 1. Discriminator update
     loss_d_mpd_val = 0.0
     loss_d_mrd_val = 0.0
@@ -184,10 +208,10 @@ def train_step_autoencoder(
     grad_norm_d = 0.0
     if use_disc:
         opt_d.zero_grad(set_to_none=True)
-        recon_det = recon.detach()
+        recon_d_det = recon_d.detach()
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-            mpd_r, mpd_g, _, _ = discriminator.mpd(wav, recon_det)
-            mrd_r, mrd_g, _, _ = discriminator.mrd(wav, recon_det)
+            mpd_r, mpd_g, _, _ = discriminator.mpd(wav_d, recon_d_det)
+            mrd_r, mrd_g, _, _ = discriminator.mrd(wav_d, recon_d_det)
             loss_d_mpd = hinge_discriminator_loss(mpd_r, mpd_g)
             loss_d_mrd = hinge_discriminator_loss(mrd_r, mrd_g)
             loss_d = loss_d_mpd + mrd_weight * loss_d_mrd
@@ -214,8 +238,8 @@ def train_step_autoencoder(
         for p in discriminator.parameters():
             p.requires_grad_(False)
         with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-            _, mpd_g, mpd_rf, mpd_gf = discriminator.mpd(wav, recon)
-            _, mrd_g, mrd_rf, mrd_gf = discriminator.mrd(wav, recon)
+            _, mpd_g, mpd_rf, mpd_gf = discriminator.mpd(wav_d, recon_d)
+            _, mrd_g, mrd_rf, mrd_gf = discriminator.mrd(wav_d, recon_d)
             loss_gan_mpd = hinge_generator_loss(mpd_g)
             loss_gan_mrd = hinge_generator_loss(mrd_g)
             loss_fm_mpd = feature_matching_loss(mpd_rf, mpd_gf)
@@ -484,13 +508,17 @@ def train_autoencoder(
             sched_d=sched_d,
             map_location=device,
         )
-        print(f"Resumed from step {start_step} (best_val_mel={best_val_mel})")
+        print(f"Resumed from step {start_step} (best_val_mel={best_val_mel})", flush=True)
 
     log_interval = int(train_cfg.get("log_interval", 50))
     val_interval = int(train_cfg.get("val_interval", 1000))
     ckpt_interval = int(train_cfg.get("checkpoint_interval", 2000))
 
     disc_start_step = int(loss_cfg.get("disc_start_step", 5000))
+    raw_disc_segment = loss_cfg.get("disc_segment_samples", None)
+    disc_segment_samples = int(raw_disc_segment) if raw_disc_segment is not None else None
+    if disc_segment_samples is not None and disc_segment_samples <= 0:
+        raise ValueError(f"loss.disc_segment_samples must be positive, got {disc_segment_samples}")
     mel_weight = float(loss_cfg.get("mel_weight", 45.0))
     gan_weight = float(loss_cfg.get("gan_weight", 1.0))
     fm_weight = float(loss_cfg.get("fm_weight", 1.0))
@@ -509,7 +537,9 @@ def train_autoencoder(
     print(
         f"Autoencoder ({model_cfg.latent_rate_hz} Hz, frame_size={model_cfg.frame_size}): "
         f"enc={enc_params:,}, dec={dec_params:,}, mpd={mpd_params:,}, mrd={mrd_params:,} | "
-        f"dataset={len(train_ds):,}, batch={batch_size}, bf16={use_bf16}, device={device}"
+        f"dataset={len(train_ds):,}, batch={batch_size}, disc_seg={disc_segment_samples}, "
+        f"bf16={use_bf16}, device={device}",
+        flush=True,
     )
 
     step = start_step
@@ -544,6 +574,7 @@ def train_autoencoder(
                 wav=wav,
                 step=step,
                 disc_start_step=disc_start_step,
+                disc_segment_samples=disc_segment_samples,
                 mel_weight=mel_weight,
                 gan_weight=gan_weight,
                 fm_weight=fm_weight,
@@ -584,7 +615,8 @@ def train_autoencoder(
                     f"g={metrics['loss_g_total']:.3f} mel={metrics['loss_mel']:.3f} "
                     f"kl={metrics['loss_kl']:.3f} d={metrics['loss_d_total']:.3f} "
                     f"lr={log_payload['lr_g']:.2e} "
-                    f"sps={steps_per_sec:.2f} vram={peak_vram_mb:.0f}MB"
+                    f"sps={steps_per_sec:.2f} vram={peak_vram_mb:.0f}MB",
+                    flush=True,
                 )
                 window_start = time.perf_counter()
                 window_steps = 0
@@ -605,7 +637,10 @@ def train_autoencoder(
                     is_best = best_val_mel is None or val_mel < best_val_mel
                     if is_best:
                         best_val_mel = val_mel
-                    print(f"  [val step {step}] mel_l1={val_mel:.4f} kl={val_metrics['kl']:.4f}")
+                    print(
+                        f"  [val step {step}] mel_l1={val_mel:.4f} kl={val_metrics['kl']:.4f}",
+                        flush=True,
+                    )
                     if step % ckpt_interval == 0 or step == max_steps or is_best:
                         save_ae_checkpoint(
                             ckpt_mgr,

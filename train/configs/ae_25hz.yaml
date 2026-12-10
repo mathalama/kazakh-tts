@@ -36,6 +36,7 @@ loss:
   mrd_weight: 0.1
   kl_weight: 0.001
   disc_start_step: 5000
+  disc_segment_samples: 16384
 
 training:
   max_steps: 300000
