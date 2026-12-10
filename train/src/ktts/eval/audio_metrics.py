@@ -64,12 +64,20 @@ def multi_res_stft_distance(
             continue
         window = torch.hann_window(win_length, device=ref.device, dtype=ref.dtype)
         ref_stft = torch.stft(
-            ref, n_fft=n_fft, hop_length=hop_length, win_length=win_length,
-            window=window, return_complex=True,
+            ref,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            win_length=win_length,
+            window=window,
+            return_complex=True,
         )
         est_stft = torch.stft(
-            est, n_fft=n_fft, hop_length=hop_length, win_length=win_length,
-            window=window, return_complex=True,
+            est,
+            n_fft=n_fft,
+            hop_length=hop_length,
+            win_length=win_length,
+            window=window,
+            return_complex=True,
         )
         ref_mag = torch.abs(ref_stft)
         est_mag = torch.abs(est_stft)

@@ -83,6 +83,5 @@ def pairs_from_directories(ref_dir: Path, est_dir: Path) -> list[SamplePair]:
     est_map = {p.stem: p for p in est_dir.glob("*.wav")}
     common = sorted(set(ref_map) & set(est_map))
     return [
-        SamplePair(utt_id=stem, ref_path=ref_map[stem], est_path=est_map[stem])
-        for stem in common
+        SamplePair(utt_id=stem, ref_path=ref_map[stem], est_path=est_map[stem]) for stem in common
     ]

@@ -85,9 +85,7 @@ def _download_hifitts_parallel(
     fd = os.open(str(archive_path), os.O_CREAT | os.O_RDWR, 0o644)
     try:
         os.ftruncate(fd, remote_total)
-        done_bytes = sum(
-            min(part_size, remote_total - idx * part_size) for idx in completed
-        )
+        done_bytes = sum(min(part_size, remote_total - idx * part_size) for idx in completed)
         pending = [i for i in range(num_parts) if i not in completed]
         if not pending:
             state_path.unlink(missing_ok=True)
@@ -213,11 +211,7 @@ def download_hifitts(
                     mode = "ab"
                     initial = existing
                     content_len = resp.headers.get("Content-Length")
-                    total = (
-                        existing + int(content_len)
-                        if content_len is not None
-                        else remote_total
-                    )
+                    total = existing + int(content_len) if content_len is not None else remote_total
                 else:
                     mode = "wb"
                     initial = 0
@@ -256,11 +250,11 @@ def download_hifitts(
                 return archive_path
             if attempt + 1 >= max_retries:
                 raise
-            time.sleep(min(30, 2 ** attempt))
+            time.sleep(min(30, 2**attempt))
         except (urllib.error.URLError, TimeoutError, OSError):
             if attempt + 1 >= max_retries:
                 raise
-            time.sleep(min(30, 2 ** attempt))
+            time.sleep(min(30, 2**attempt))
 
     return archive_path
 

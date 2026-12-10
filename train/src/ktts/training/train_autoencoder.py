@@ -402,9 +402,7 @@ def train_autoencoder(
         device = torch.device(device_str)
 
     use_bf16 = bool(
-        train_cfg.get("bf16", True)
-        and device.type == "cuda"
-        and torch.cuda.is_bf16_supported()
+        train_cfg.get("bf16", True) and device.type == "cuda" and torch.cuda.is_bf16_supported()
     )
 
     segment_samples = int(data_cfg.get("segment_samples", 38400))
@@ -607,9 +605,7 @@ def train_autoencoder(
                     is_best = best_val_mel is None or val_mel < best_val_mel
                     if is_best:
                         best_val_mel = val_mel
-                    print(
-                        f"  [val step {step}] mel_l1={val_mel:.4f} kl={val_metrics['kl']:.4f}"
-                    )
+                    print(f"  [val step {step}] mel_l1={val_mel:.4f} kl={val_metrics['kl']:.4f}")
                     if step % ckpt_interval == 0 or step == max_steps or is_best:
                         save_ae_checkpoint(
                             ckpt_mgr,
