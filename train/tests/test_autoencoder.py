@@ -1,0 +1,296 @@
+"""Unit tests for audio autoencoder, discriminators, training, checkpoints, and HiFi-TTS prep."""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+import torch
+
+from ktts.data.hifitts import inspect_hifitts, prepare_hifitts
+from ktts.data.prepare import PrepareConfig
+from ktts.models import (
+    AudioAutoencoder,
+    AutoencoderConfig,
+    MultiDiscriminator,
+    MultiResolutionMelLoss,
+    kl_divergence_loss,
+)
+from ktts.training.checkpoint import CheckpointManager
+from ktts.training.train_autoencoder import (
+    _select_balanced_records,
+    load_ae_checkpoint,
+    load_autoencoder_from_checkpoint,
+    make_warmup_cosine_scheduler,
+    save_ae_checkpoint,
+    train_step_autoencoder,
+)
+
+
+def _tiny_cfg(latent_rate_hz: float = 12.5) -> AutoencoderConfig:
+    return AutoencoderConfig(
+        latent_rate_hz=latent_rate_hz,
+        latent_dim=8,
+        encoder_dim=32,
+        encoder_intermediate_dim=64,
+        encoder_blocks_per_stage=1,
+        decoder_dim=32,
+        decoder_intermediate_dim=64,
+        decoder_num_layers=2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("latent_rate_hz", "expected_frame_size"),
+    [(12.5, 1920), (25.0, 960)],
+)
+def test_latent_frame_count_and_exact_output_length(
+    latent_rate_hz: float,
+    expected_frame_size: int,
+) -> None:
+    ae = AudioAutoencoder(_tiny_cfg(latent_rate_hz))
+    ae.eval()
+    length = expected_frame_size * 5
+    wav = torch.randn(2, length)
+
+    mean, logvar = ae.encode(wav)
+    assert ae.frame_size == expected_frame_size
+    assert mean.shape == (2, 8, length // expected_frame_size)
+    assert logvar.shape == (2, 8, length // expected_frame_size)
+
+    recon = ae.decode(mean)
+    assert recon.shape == (2, length)
+
+    # Arbitrary non-multiple length via reconstruct wrapper
+    arb_len = expected_frame_size * 3 + 371
+    wav_arb = torch.randn(arb_len)
+    recon_arb, mean_arb, _ = ae.reconstruct(wav_arb, sample=False)
+    assert recon_arb.shape == (arb_len,)
+    assert mean_arb.shape == (1, 8, math.ceil(arb_len / expected_frame_size))
+
+
+def test_kl_zero_at_standard_normal() -> None:
+    mean = torch.zeros(2, 64, 20)
+    logvar = torch.zeros(2, 64, 20)
+    kl = kl_divergence_loss(mean, logvar)
+    assert float(kl.item()) == pytest.approx(0.0, abs=1e-7)
+
+
+def test_two_training_steps_before_and_after_disc_start() -> None:
+    torch.manual_seed(0)
+    ae = AudioAutoencoder(_tiny_cfg(12.5))
+    disc = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.9))
+
+    wav = torch.randn(2, 1920 * 4)
+
+    # Step 0: before disc_start_step=1 (no discriminator update)
+    m0 = train_step_autoencoder(
+        ae,
+        disc,
+        mel_loss_fn,
+        opt_g,
+        opt_d,
+        wav,
+        step=0,
+        disc_start_step=1,
+    )
+    assert m0["loss_d_total"] == 0.0
+    assert m0["loss_gan_mpd"] == 0.0
+    assert all(math.isfinite(v) for v in m0.values())
+
+    # Step 1: at disc_start_step=1 (GAN active)
+    m1 = train_step_autoencoder(
+        ae,
+        disc,
+        mel_loss_fn,
+        opt_g,
+        opt_d,
+        wav,
+        step=1,
+        disc_start_step=1,
+    )
+    assert m1["loss_d_total"] > 0.0
+    assert all(math.isfinite(v) for v in m1.values())
+
+
+def test_checkpoint_save_and_resume_preserves_step_and_weights(tmp_path: Path) -> None:
+    torch.manual_seed(7)
+    cfg = _tiny_cfg(25.0)
+    ae = AudioAutoencoder(cfg)
+    disc = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    sched_g = make_warmup_cosine_scheduler(opt_g, warmup_steps=5, max_steps=20)
+    sched_d = make_warmup_cosine_scheduler(opt_d, warmup_steps=5, max_steps=20)
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+
+    wav = torch.randn(2, 960 * 4)
+    train_step_autoencoder(ae, disc, mel_loss_fn, opt_g, opt_d, wav, step=1, disc_start_step=1)
+    sched_g.step()
+    sched_d.step()
+
+    mgr = CheckpointManager(tmp_path / "ckpts", keep_last=2)
+    ckpt_path = save_ae_checkpoint(
+        mgr, ae, disc, opt_g, opt_d, sched_g, sched_d, step=42, best_metric=1.23, is_best=True
+    )
+
+    ae2 = AudioAutoencoder(cfg)
+    disc2 = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    opt_g2 = torch.optim.AdamW(ae2.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d2 = torch.optim.AdamW(disc2.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    sched_g2 = make_warmup_cosine_scheduler(opt_g2, warmup_steps=5, max_steps=20)
+    sched_d2 = make_warmup_cosine_scheduler(opt_d2, warmup_steps=5, max_steps=20)
+
+    loaded_step, best_metric = load_ae_checkpoint(
+        mgr, ae2, disc2, opt_g2, opt_d2, sched_g2, sched_d2
+    )
+    assert loaded_step == 42
+    assert best_metric == pytest.approx(1.23)
+
+    for p1, p2 in zip(ae.parameters(), ae2.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+    for p1, p2 in zip(disc.parameters(), disc2.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+    # Also test inference loader
+    ae_inf, inf_step = load_autoencoder_from_checkpoint(ckpt_path)
+    assert inf_step == 42
+    for p1, p2 in zip(ae.parameters(), ae_inf.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+
+def test_prepare_hifitts_synthetic(tmp_path: Path) -> None:
+    raw_root = tmp_path / "raw" / "hifitts" / "hi_fi_tts_v0"
+    audio_dir = raw_root / "audio" / "92" / "book1"
+    audio_dir.mkdir(parents=True)
+
+    sr = 44100
+    t = np.linspace(0.0, 1.2, int(sr * 1.2), endpoint=False, dtype=np.float32)
+    tone = 0.2 * np.sin(2.0 * np.pi * 440.0 * t)
+    short_tone = 0.2 * np.sin(2.0 * np.pi * 440.0 * t[: int(sr * 0.1)])
+
+    train_flac = audio_dir / "utt01.flac"
+    short_flac = audio_dir / "utt02_short.flac"
+    dev_flac = audio_dir / "utt03_dev.flac"
+    test_flac = audio_dir / "utt04_test.flac"
+    other_flac = audio_dir / "utt05_other.flac"
+
+    sf.write(str(train_flac), tone, sr)
+    sf.write(str(short_flac), short_tone, sr)
+    sf.write(str(dev_flac), tone, sr)
+    sf.write(str(test_flac), tone, sr)
+    sf.write(str(other_flac), tone, sr)
+
+    def _write_mf(name: str, rows: list[dict[str, object]]) -> None:
+        with (raw_root / name).open("w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row) + "\n")
+
+    _write_mf(
+        "92_manifest_clean_train.json",
+        [
+            {
+                "audio_filepath": "audio/92/book1/utt01.flac",
+                "text": "Hello, World! 123",
+                "duration": 1.2,
+            },
+            {
+                "audio_filepath": "audio/92/book1/utt02_short.flac",
+                "text": "Too short.",
+                "duration": 0.1,
+            },
+        ],
+    )
+    _write_mf(
+        "92_manifest_clean_dev.json",
+        [
+            {
+                "audio_filepath": "audio/92/book1/utt03_dev.flac",
+                "text": "Dev utterance.",
+                "duration": 1.2,
+            }
+        ],
+    )
+    _write_mf(
+        "92_manifest_clean_test.json",
+        [
+            {
+                "audio_filepath": "audio/92/book1/utt04_test.flac",
+                "text": "Test utterance.",
+                "duration": 1.2,
+            }
+        ],
+    )
+    _write_mf(
+        "92_manifest_other_train.json",
+        [
+            {
+                "audio_filepath": "audio/92/book1/utt05_other.flac",
+                "text": "Other subset should be ignored.",
+                "duration": 1.2,
+            }
+        ],
+    )
+
+    info = inspect_hifitts(tmp_path / "raw" / "hifitts")
+    assert set(info["subsets"].keys()) == {"clean", "other"}
+    assert info["subsets"]["clean"]["entries"] == 4
+    assert info["subsets"]["other"]["entries"] == 1
+
+    processed_dir = tmp_path / "processed" / "hifitts"
+    manifests_dir = tmp_path / "manifests" / "hifitts"
+    summary = prepare_hifitts(
+        raw_dir=tmp_path / "raw" / "hifitts",
+        processed_dir=processed_dir,
+        manifests_dir=manifests_dir,
+        rel_base=tmp_path,
+        config=PrepareConfig(),
+        workers=1,
+        show_progress=False,
+    )
+
+    assert summary["raw_entries"] == 4
+    assert summary["kept_entries"] == 3
+    assert summary["dropped_entries"] == 1
+    assert summary["dropped_by_reason"] == {"too_short": 1}
+    assert not (manifests_dir / "alphabet.json").exists()
+
+    train_lines = (manifests_dir / "all" / "train.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(train_lines) == 1
+    rec = json.loads(train_lines[0])
+    assert rec["text"] == "Hello, World! 123"
+    assert rec["sample_rate"] == 24000
+    assert (tmp_path / rec["audio_path"]).exists()
+
+
+def test_select_balanced_records_across_speakers() -> None:
+    records = (
+        [{"utt_id": f"6097_{i}", "speaker": "6097"} for i in range(10)]
+        + [{"utt_id": f"9017_{i}", "speaker": "9017"} for i in range(10)]
+        + [{"utt_id": f"92_{i}", "speaker": "92"} for i in range(10)]
+    )
+    selected = _select_balanced_records(records, limit=8)
+    assert len(selected) == 8
+    counts: dict[str, int] = {}
+    for rec in selected:
+        counts[rec["speaker"]] = counts.get(rec["speaker"], 0) + 1
+    assert counts == {"6097": 3, "9017": 3, "92": 2}

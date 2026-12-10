@@ -174,6 +174,55 @@ def normalize_loudness(
     return (audio * gain).astype(np.float32), peak_limited
 
 
+def resolve_stored_path(wav_path: Path, rel_base: Path | None) -> str:
+    if rel_base is not None and wav_path.is_relative_to(rel_base):
+        return str(wav_path.relative_to(rel_base))
+    return str(wav_path)
+
+
+def process_audio_file(
+    audio_path: Path,
+    out_wav_path: Path,
+    cfg: PrepareConfig,
+) -> tuple[tuple[int, float, bool] | None, str | None]:
+    """Read, resample to target_sr, trim silence, filter duration, normalize, and save PCM_16 wav.
+
+    Returns ((num_samples, duration, peak_limited), None) on success, or (None, drop_reason).
+    """
+    try:
+        audio, orig_sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+    except Exception:
+        return None, "audio_read_error"
+
+    if audio.size == 0:
+        return None, "empty_audio"
+    if not np.isfinite(audio).all():
+        return None, "non_finite_audio"
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+
+    audio = resample_audio(audio, orig_sr, cfg.target_sr)
+    audio = trim_silence(audio, cfg.target_sr, top_db=cfg.top_db, pad_ms=cfg.pad_ms)
+    if audio.size == 0:
+        return None, "silent_audio"
+
+    duration = len(audio) / cfg.target_sr
+    if duration < cfg.min_duration_sec:
+        return None, "too_short"
+    if duration > cfg.max_duration_sec:
+        return None, "too_long"
+
+    audio, peak_limited = normalize_loudness(
+        audio,
+        target_dbfs=cfg.target_dbfs,
+        peak_ceiling_dbfs=cfg.peak_ceiling_dbfs,
+    )
+
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out_wav_path), audio, cfg.target_sr, subtype="PCM_16")
+    return (int(len(audio)), duration, peak_limited), None
+
+
 def _process_one(
     task: tuple[RawEntry, Path, Path | None, PrepareConfig],
 ) -> tuple[dict[str, Any] | None, str | None, bool]:
@@ -192,52 +241,20 @@ def _process_one(
         return None, drop_reason or "empty_text", False
     raw_text = clean_raw_text(raw_content)
 
-    try:
-        audio, orig_sr = sf.read(str(entry.audio_path), dtype="float32", always_2d=False)
-    except Exception:
-        return None, "audio_read_error", False
+    wav_path = out_audio_dir / entry.speaker / f"{entry.utt_id}.wav"
+    audio_result, audio_err = process_audio_file(entry.audio_path, wav_path, cfg)
+    if audio_result is None:
+        return None, audio_err or "audio_read_error", False
 
-    if audio.size == 0:
-        return None, "empty_audio", False
-    if not np.isfinite(audio).all():
-        return None, "non_finite_audio", False
-    if audio.ndim > 1:
-        audio = audio.mean(axis=1)
-
-    audio = resample_audio(audio, orig_sr, cfg.target_sr)
-    audio = trim_silence(audio, cfg.target_sr, top_db=cfg.top_db, pad_ms=cfg.pad_ms)
-    if audio.size == 0:
-        return None, "silent_audio", False
-
-    duration = len(audio) / cfg.target_sr
-    if duration < cfg.min_duration_sec:
-        return None, "too_short", False
-    if duration > cfg.max_duration_sec:
-        return None, "too_long", False
-
-    audio, peak_limited = normalize_loudness(
-        audio,
-        target_dbfs=cfg.target_dbfs,
-        peak_ceiling_dbfs=cfg.peak_ceiling_dbfs,
-    )
-
-    spk_dir = out_audio_dir / entry.speaker
-    spk_dir.mkdir(parents=True, exist_ok=True)
-    wav_path = spk_dir / f"{entry.utt_id}.wav"
-    sf.write(str(wav_path), audio, cfg.target_sr, subtype="PCM_16")
-
-    stored_path = (
-        str(wav_path.relative_to(rel_base))
-        if rel_base is not None and wav_path.is_relative_to(rel_base)
-        else str(wav_path)
-    )
+    num_samples, duration, peak_limited = audio_result
+    stored_path = resolve_stored_path(wav_path, rel_base)
     record = {
         "utt_id": entry.utt_id,
         "speaker": entry.speaker,
         "domain": entry.domain,
         "audio_path": stored_path,
         "sample_rate": cfg.target_sr,
-        "num_samples": int(len(audio)),
+        "num_samples": num_samples,
         "duration": round(duration, 4),
         "raw_text": raw_text,
         "text": text,

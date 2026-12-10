@@ -1,0 +1,54 @@
+model:
+  sample_rate: 24000
+  n_fft: 960
+  hop_length: 240
+  win_length: 960
+  n_mels: 100
+  f_min: 0.0
+  f_max: 12000.0
+  latent_rate_hz: 25.0
+  latent_dim: 64
+  encoder_dim: 512
+  encoder_intermediate_dim: 1536
+  encoder_blocks_per_stage: 2
+  decoder_dim: 512
+  decoder_intermediate_dim: 1536
+  decoder_num_layers: 8
+
+data:
+  train_manifests:
+    - manifests/kazakhtts2/all/train.jsonl
+    - manifests/hifitts/all/train.jsonl
+  val_manifests:
+    kazakh: manifests/kazakhtts2/F1/val.jsonl
+    hifitts: manifests/hifitts/all/dev.jsonl
+  val_samples_per_manifest: 8
+  segment_samples: 38400
+  batch_size: 12
+  num_workers: 4
+
+loss:
+  # Weights from Vocos 24 kHz config (gemelo-ai/vocos configs/vocos.yaml):
+  # mel_loss_coeff=45, mrd_loss_coeff=0.1, MPD GAN=1.0, feature matching=1.0
+  mel_weight: 45.0
+  gan_weight: 1.0
+  fm_weight: 1.0
+  mrd_weight: 0.1
+  kl_weight: 0.001
+  disc_start_step: 5000
+
+training:
+  max_steps: 300000
+  lr: 0.0002
+  betas: [0.8, 0.9]
+  weight_decay: 0.01
+  warmup_steps: 1000
+  min_lr_ratio: 0.0
+  grad_clip_gen: 1000.0
+  grad_clip_disc: 10.0
+  bf16: true
+  seed: 42
+  log_interval: 50
+  val_interval: 1000
+  checkpoint_interval: 2000
+  keep_last_checkpoints: 3

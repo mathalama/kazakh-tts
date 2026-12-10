@@ -1,0 +1,651 @@
+"""Training loop for the VAE + GAN audio autoencoder."""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+import torch
+import yaml
+from torch.utils.data import ConcatDataset, DataLoader
+
+from ktts.data.dataset import AudioSegmentDataset, load_manifest
+from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig
+from ktts.models.discriminators import MultiDiscriminator
+from ktts.models.losses import (
+    MultiResolutionMelLoss,
+    feature_matching_loss,
+    hinge_discriminator_loss,
+    hinge_generator_loss,
+    kl_divergence_loss,
+)
+from ktts.training.checkpoint import CheckpointManager
+from ktts.training.logging import ExperimentLogger
+
+
+def load_yaml_config(path: Path) -> dict[str, Any]:
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def build_autoencoder_config(model_cfg: dict[str, Any]) -> AutoencoderConfig:
+    return AutoencoderConfig(
+        sample_rate=int(model_cfg.get("sample_rate", 24000)),
+        n_fft=int(model_cfg.get("n_fft", 960)),
+        hop_length=int(model_cfg.get("hop_length", 240)),
+        win_length=int(model_cfg.get("win_length", 960)),
+        n_mels=int(model_cfg.get("n_mels", 100)),
+        f_min=float(model_cfg.get("f_min", 0.0)),
+        f_max=float(model_cfg.get("f_max", 12000.0)),
+        latent_rate_hz=float(model_cfg.get("latent_rate_hz", 12.5)),
+        latent_dim=int(model_cfg.get("latent_dim", 64)),
+        encoder_dim=int(model_cfg.get("encoder_dim", 512)),
+        encoder_intermediate_dim=int(model_cfg.get("encoder_intermediate_dim", 1536)),
+        encoder_blocks_per_stage=int(model_cfg.get("encoder_blocks_per_stage", 2)),
+        decoder_dim=int(model_cfg.get("decoder_dim", 512)),
+        decoder_intermediate_dim=int(model_cfg.get("decoder_intermediate_dim", 1536)),
+        decoder_num_layers=int(model_cfg.get("decoder_num_layers", 8)),
+    )
+
+
+def make_warmup_cosine_scheduler(
+    optimizer: torch.optim.Optimizer,
+    warmup_steps: int,
+    max_steps: int,
+    min_lr_ratio: float = 0.0,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup for warmup_steps followed by cosine decay to max_steps."""
+    warmup = max(0, int(warmup_steps))
+    total = max(1, int(max_steps))
+
+    def lr_lambda(step: int) -> float:
+        if warmup > 0 and step < warmup:
+            return float(step + 1) / float(warmup)
+        if step >= total:
+            return min_lr_ratio
+        progress = float(step - warmup) / float(max(1, total - warmup))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _resolve_path(path_str: str | Path, data_root: Path | None) -> Path:
+    p = Path(path_str).expanduser()
+    if p.is_absolute():
+        return p
+    if data_root is not None:
+        return data_root / p
+    return p
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _select_balanced_records(
+    records: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select up to `limit` records distributed evenly across speakers."""
+    if limit <= 0 or not records:
+        return []
+    by_speaker: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        spk = str(rec.get("speaker", ""))
+        by_speaker.setdefault(spk, []).append(rec)
+
+    selected: list[dict[str, Any]] = []
+    speakers = list(by_speaker.keys())
+    idx = 0
+    while len(selected) < limit:
+        added = False
+        for spk in speakers:
+            bucket = by_speaker[spk]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added = True
+                if len(selected) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+def _load_fixed_val_items(
+    val_manifests: dict[str, str],
+    samples_per_manifest: int,
+    data_root: Path | None,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for name, rel_path in val_manifests.items():
+        mf_path = _resolve_path(rel_path, data_root)
+        if not mf_path.exists():
+            continue
+        records = _select_balanced_records(load_manifest(mf_path), samples_per_manifest)
+        for rec in records:
+            audio_p = _resolve_path(rec["audio_path"], data_root)
+            wav, sr = sf.read(str(audio_p), dtype="float32", always_2d=False)
+            if wav.ndim > 1:
+                wav = wav.mean(axis=1)
+            items.append(
+                {
+                    "group": name,
+                    "utt_id": rec["utt_id"],
+                    "wav": torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)),
+                    "sample_rate": int(sr),
+                }
+            )
+    return items
+
+
+def train_step_autoencoder(
+    autoencoder: AudioAutoencoder,
+    discriminator: MultiDiscriminator,
+    mel_loss_fn: MultiResolutionMelLoss,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+    wav: torch.Tensor,
+    step: int,
+    *,
+    disc_start_step: int = 5000,
+    mel_weight: float = 45.0,
+    gan_weight: float = 1.0,
+    fm_weight: float = 1.0,
+    mrd_weight: float = 0.1,
+    kl_weight: float = 1e-3,
+    grad_clip_gen: float = 1000.0,
+    grad_clip_disc: float = 10.0,
+    use_bf16: bool = False,
+) -> dict[str, float]:
+    """Run one generator (+ optional discriminator) optimization step."""
+    device_type = wav.device.type
+    amp_enabled = bool(use_bf16 and device_type == "cuda")
+    use_disc = step >= disc_start_step
+
+    # Forward generator
+    with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+        recon, mean, logvar = autoencoder(wav)
+
+    # 1. Discriminator update
+    loss_d_mpd_val = 0.0
+    loss_d_mrd_val = 0.0
+    loss_d_total_val = 0.0
+    grad_norm_d = 0.0
+    if use_disc:
+        opt_d.zero_grad(set_to_none=True)
+        recon_det = recon.detach()
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            mpd_r, mpd_g, _, _ = discriminator.mpd(wav, recon_det)
+            mrd_r, mrd_g, _, _ = discriminator.mrd(wav, recon_det)
+            loss_d_mpd = hinge_discriminator_loss(mpd_r, mpd_g)
+            loss_d_mrd = hinge_discriminator_loss(mrd_r, mrd_g)
+            loss_d = loss_d_mpd + mrd_weight * loss_d_mrd
+        loss_d.backward()
+        grad_norm_d = float(
+            torch.nn.utils.clip_grad_norm_(discriminator.parameters(), grad_clip_disc).item()
+        )
+        opt_d.step()
+        loss_d_mpd_val = float(loss_d_mpd.item())
+        loss_d_mrd_val = float(loss_d_mrd.item())
+        loss_d_total_val = float(loss_d.item())
+
+    # 2. Generator update
+    opt_g.zero_grad(set_to_none=True)
+    mel_loss = mel_loss_fn(recon, wav)
+    kl_loss = kl_divergence_loss(mean.float(), logvar.float())
+
+    loss_gan_mpd_val = 0.0
+    loss_gan_mrd_val = 0.0
+    loss_fm_mpd_val = 0.0
+    loss_fm_mrd_val = 0.0
+
+    if use_disc:
+        for p in discriminator.parameters():
+            p.requires_grad_(False)
+        with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
+            _, mpd_g, mpd_rf, mpd_gf = discriminator.mpd(wav, recon)
+            _, mrd_g, mrd_rf, mrd_gf = discriminator.mrd(wav, recon)
+            loss_gan_mpd = hinge_generator_loss(mpd_g)
+            loss_gan_mrd = hinge_generator_loss(mrd_g)
+            loss_fm_mpd = feature_matching_loss(mpd_rf, mpd_gf)
+            loss_fm_mrd = feature_matching_loss(mrd_rf, mrd_gf)
+        for p in discriminator.parameters():
+            p.requires_grad_(True)
+
+        loss_g = (
+            mel_weight * mel_loss
+            + kl_weight * kl_loss
+            + gan_weight * (loss_gan_mpd + mrd_weight * loss_gan_mrd)
+            + fm_weight * (loss_fm_mpd + mrd_weight * loss_fm_mrd)
+        )
+        loss_gan_mpd_val = float(loss_gan_mpd.item())
+        loss_gan_mrd_val = float(loss_gan_mrd.item())
+        loss_fm_mpd_val = float(loss_fm_mpd.item())
+        loss_fm_mrd_val = float(loss_fm_mrd.item())
+    else:
+        loss_g = mel_weight * mel_loss + kl_weight * kl_loss
+
+    loss_g.backward()
+    grad_norm_g = float(
+        torch.nn.utils.clip_grad_norm_(autoencoder.parameters(), grad_clip_gen).item()
+    )
+    opt_g.step()
+
+    return {
+        "loss_g_total": float(loss_g.item()),
+        "loss_mel": float(mel_loss.item()),
+        "loss_kl": float(kl_loss.item()),
+        "loss_gan_mpd": loss_gan_mpd_val,
+        "loss_gan_mrd": loss_gan_mrd_val,
+        "loss_fm_mpd": loss_fm_mpd_val,
+        "loss_fm_mrd": loss_fm_mrd_val,
+        "loss_d_total": loss_d_total_val,
+        "loss_d_mpd": loss_d_mpd_val,
+        "loss_d_mrd": loss_d_mrd_val,
+        "grad_norm_g": grad_norm_g,
+        "grad_norm_d": grad_norm_d,
+    }
+
+
+@torch.inference_mode()
+def run_validation(
+    autoencoder: AudioAutoencoder,
+    mel_loss_fn: MultiResolutionMelLoss,
+    val_items: list[dict[str, Any]],
+    device: torch.device,
+    logger: ExperimentLogger,
+    step: int,
+    log_originals: bool = False,
+) -> dict[str, float]:
+    """Validate on full utterances and log scalars + audio to TensorBoard."""
+    if not val_items:
+        return {}
+    was_training = autoencoder.training
+    autoencoder.eval()
+
+    mel_vals: list[float] = []
+    kl_vals: list[float] = []
+    by_group: dict[str, list[float]] = {}
+
+    for item in val_items:
+        wav = item["wav"].to(device)
+        recon, mean, logvar = autoencoder.reconstruct(wav, sample=False)
+        mel = float(mel_loss_fn(recon.unsqueeze(0), wav.unsqueeze(0)).item())
+        kl = float(kl_divergence_loss(mean.float(), logvar.float()).item())
+        mel_vals.append(mel)
+        kl_vals.append(kl)
+        by_group.setdefault(item["group"], []).append(mel)
+
+        tag_base = f"val_audio/{item['group']}/{item['utt_id']}"
+        if log_originals:
+            logger.log_audio(f"{tag_base}_orig", wav, item["sample_rate"], step=0)
+        logger.log_audio(f"{tag_base}_recon", recon, item["sample_rate"], step=step)
+
+    if was_training:
+        autoencoder.train()
+
+    metrics: dict[str, float] = {
+        "mel_l1": float(np.mean(mel_vals)),
+        "kl": float(np.mean(kl_vals)),
+    }
+    for group, vals in by_group.items():
+        metrics[f"{group}_mel_l1"] = float(np.mean(vals))
+    logger.log_scalars(metrics, step=step, prefix="val")
+    logger.flush()
+    return metrics
+
+
+def save_ae_checkpoint(
+    ckpt_mgr: CheckpointManager,
+    autoencoder: AudioAutoencoder,
+    discriminator: MultiDiscriminator,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+    sched_g: Any,
+    sched_d: Any,
+    step: int,
+    best_metric: float | None = None,
+    is_best: bool = False,
+) -> Path:
+    extra = {
+        "model_config": asdict(autoencoder.cfg),
+        "discriminator": discriminator.state_dict(),
+        "opt_disc": opt_d.state_dict(),
+        "sched_disc": sched_d.state_dict(),
+    }
+    return ckpt_mgr.save(
+        model=autoencoder,
+        step=step,
+        optimizer=opt_g,
+        scheduler=sched_g,
+        best_metric=best_metric,
+        is_best=is_best,
+        extra=extra,
+    )
+
+
+def load_ae_checkpoint(
+    ckpt_mgr: CheckpointManager,
+    autoencoder: AudioAutoencoder,
+    discriminator: MultiDiscriminator | None = None,
+    opt_g: torch.optim.Optimizer | None = None,
+    opt_d: torch.optim.Optimizer | None = None,
+    sched_g: Any | None = None,
+    sched_d: Any | None = None,
+    path: Path | None = None,
+    map_location: str | torch.device = "cpu",
+    restore_rng: bool = True,
+) -> tuple[int, float | None]:
+    state = ckpt_mgr.load(
+        model=autoencoder,
+        path=path,
+        optimizer=opt_g,
+        scheduler=sched_g,
+        map_location=map_location,
+        restore_rng=restore_rng,
+    )
+    if state.step > 0:
+        if discriminator is not None and "discriminator" in state.extra:
+            discriminator.load_state_dict(state.extra["discriminator"])
+        if opt_d is not None and "opt_disc" in state.extra:
+            opt_d.load_state_dict(state.extra["opt_disc"])
+        if sched_d is not None and "sched_disc" in state.extra:
+            sched_d.load_state_dict(state.extra["sched_disc"])
+    return state.step, state.best_metric
+
+
+def load_autoencoder_from_checkpoint(
+    checkpoint_path: Path,
+    device: str | torch.device = "cpu",
+) -> tuple[AudioAutoencoder, int]:
+    """Load an AudioAutoencoder for inference/evaluation from a saved checkpoint."""
+    payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
+    extra = payload.get("extra", {})
+    if "model_config" not in extra:
+        raise ValueError(f"Checkpoint {checkpoint_path} does not contain extra.model_config")
+    cfg = build_autoencoder_config(extra["model_config"])
+    model = AudioAutoencoder(cfg).to(device)
+    model.load_state_dict(payload["model"])
+    model.eval()
+    return model, int(payload.get("step", 0))
+
+
+def train_autoencoder(
+    config: dict[str, Any],
+    run_dir: Path,
+    data_root: Path | None = None,
+    resume: bool = False,
+    device_str: str | None = None,
+) -> dict[str, Any]:
+    """Full autoencoder training entry point."""
+    train_cfg = config["training"]
+    data_cfg = config["data"]
+    loss_cfg = config["loss"]
+    model_cfg = build_autoencoder_config(config["model"])
+
+    _seed_everything(int(train_cfg.get("seed", 42)))
+
+    if device_str is None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_str)
+
+    use_bf16 = bool(
+        train_cfg.get("bf16", True) and device.type == "cuda" and torch.cuda.is_bf16_supported()
+    )
+
+    segment_samples = int(data_cfg.get("segment_samples", 38400))
+    if segment_samples % model_cfg.frame_size != 0:
+        raise ValueError(
+            f"segment_samples ({segment_samples}) must be divisible by "
+            f"frame_size ({model_cfg.frame_size})"
+        )
+
+    datasets = [
+        AudioSegmentDataset(
+            manifest_path=_resolve_path(mf, data_root),
+            segment_samples=segment_samples,
+            data_root=data_root,
+            random_crop=True,
+        )
+        for mf in data_cfg["train_manifests"]
+    ]
+    train_ds: Any = ConcatDataset(datasets) if len(datasets) > 1 else datasets[0]
+    batch_size = int(data_cfg.get("batch_size", 16))
+    num_workers = int(data_cfg.get("num_workers", 4))
+
+    loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        drop_last=True,
+        persistent_workers=(num_workers > 0),
+    )
+
+    val_items = _load_fixed_val_items(
+        val_manifests=data_cfg.get("val_manifests", {}),
+        samples_per_manifest=int(data_cfg.get("val_samples_per_manifest", 8)),
+        data_root=data_root,
+    )
+
+    autoencoder = AudioAutoencoder(model_cfg).to(device)
+    discriminator = MultiDiscriminator().to(device)
+    mel_loss_fn = MultiResolutionMelLoss(
+        sample_rate=model_cfg.sample_rate,
+        f_min=model_cfg.f_min,
+        f_max=model_cfg.f_max,
+    ).to(device)
+
+    lr = float(train_cfg.get("lr", 2e-4))
+    betas = tuple(float(b) for b in train_cfg.get("betas", [0.8, 0.9]))
+    weight_decay = float(train_cfg.get("weight_decay", 0.01))
+    max_steps = int(train_cfg.get("max_steps", 300000))
+    warmup_steps = int(train_cfg.get("warmup_steps", 1000))
+    min_lr_ratio = float(train_cfg.get("min_lr_ratio", 0.0))
+
+    opt_g = torch.optim.AdamW(
+        autoencoder.parameters(), lr=lr, betas=betas, weight_decay=weight_decay
+    )
+    opt_d = torch.optim.AdamW(
+        discriminator.parameters(), lr=lr, betas=betas, weight_decay=weight_decay
+    )
+    sched_g = make_warmup_cosine_scheduler(opt_g, warmup_steps, max_steps, min_lr_ratio)
+    sched_d = make_warmup_cosine_scheduler(opt_d, warmup_steps, max_steps, min_lr_ratio)
+
+    run_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_mgr = CheckpointManager(
+        run_dir / "checkpoints",
+        keep_last=int(train_cfg.get("keep_last_checkpoints", 3)),
+    )
+
+    start_step = 0
+    best_val_mel: float | None = None
+    if resume:
+        start_step, best_val_mel = load_ae_checkpoint(
+            ckpt_mgr,
+            autoencoder=autoencoder,
+            discriminator=discriminator,
+            opt_g=opt_g,
+            opt_d=opt_d,
+            sched_g=sched_g,
+            sched_d=sched_d,
+            map_location=device,
+        )
+        print(f"Resumed from step {start_step} (best_val_mel={best_val_mel})")
+
+    log_interval = int(train_cfg.get("log_interval", 50))
+    val_interval = int(train_cfg.get("val_interval", 1000))
+    ckpt_interval = int(train_cfg.get("checkpoint_interval", 2000))
+
+    disc_start_step = int(loss_cfg.get("disc_start_step", 5000))
+    mel_weight = float(loss_cfg.get("mel_weight", 45.0))
+    gan_weight = float(loss_cfg.get("gan_weight", 1.0))
+    fm_weight = float(loss_cfg.get("fm_weight", 1.0))
+    mrd_weight = float(loss_cfg.get("mrd_weight", 0.1))
+    kl_weight = float(loss_cfg.get("kl_weight", 1e-3))
+    grad_clip_gen = float(train_cfg.get("grad_clip_gen", 1000.0))
+    grad_clip_disc = float(train_cfg.get("grad_clip_disc", 10.0))
+
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+
+    enc_params = sum(p.numel() for p in autoencoder.encoder.parameters())
+    dec_params = sum(p.numel() for p in autoencoder.decoder.parameters())
+    mpd_params = sum(p.numel() for p in discriminator.mpd.parameters())
+    mrd_params = sum(p.numel() for p in discriminator.mrd.parameters())
+    print(
+        f"Autoencoder ({model_cfg.latent_rate_hz} Hz, frame_size={model_cfg.frame_size}): "
+        f"enc={enc_params:,}, dec={dec_params:,}, mpd={mpd_params:,}, mrd={mrd_params:,} | "
+        f"dataset={len(train_ds):,}, batch={batch_size}, bf16={use_bf16}, device={device}"
+    )
+
+    step = start_step
+    first_metrics: dict[str, float] | None = None
+    last_metrics: dict[str, float] = {}
+    val_logged_orig = start_step > 0
+    total_steps_done = 0
+    run_start_time = time.perf_counter()
+
+    with ExperimentLogger(run_dir) as logger:
+        if start_step == 0:
+            logger.log_config(config)
+
+        data_iter = iter(loader)
+        window_start = time.perf_counter()
+        window_steps = 0
+
+        while step < max_steps:
+            try:
+                batch = next(data_iter)
+            except StopIteration:
+                data_iter = iter(loader)
+                batch = next(data_iter)
+
+            wav = batch["audio"].to(device, non_blocking=True)
+            metrics = train_step_autoencoder(
+                autoencoder=autoencoder,
+                discriminator=discriminator,
+                mel_loss_fn=mel_loss_fn,
+                opt_g=opt_g,
+                opt_d=opt_d,
+                wav=wav,
+                step=step,
+                disc_start_step=disc_start_step,
+                mel_weight=mel_weight,
+                gan_weight=gan_weight,
+                fm_weight=fm_weight,
+                mrd_weight=mrd_weight,
+                kl_weight=kl_weight,
+                grad_clip_gen=grad_clip_gen,
+                grad_clip_disc=grad_clip_disc,
+                use_bf16=use_bf16,
+            )
+            sched_g.step()
+            sched_d.step()
+            step += 1
+            window_steps += 1
+            total_steps_done += 1
+
+            if first_metrics is None:
+                first_metrics = dict(metrics)
+            last_metrics = metrics
+
+            if step % log_interval == 0 or step == max_steps or step == start_step + 1:
+                elapsed = max(1e-6, time.perf_counter() - window_start)
+                steps_per_sec = window_steps / elapsed
+                peak_vram_mb = (
+                    torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+                    if device.type == "cuda"
+                    else 0.0
+                )
+                log_payload = {
+                    **metrics,
+                    "lr_g": float(opt_g.param_groups[0]["lr"]),
+                    "lr_d": float(opt_d.param_groups[0]["lr"]),
+                    "steps_per_sec": steps_per_sec,
+                    "peak_vram_mb": peak_vram_mb,
+                }
+                logger.log_scalars(log_payload, step=step, prefix="train")
+                print(
+                    f"[step {step:>6d}/{max_steps}] "
+                    f"g={metrics['loss_g_total']:.3f} mel={metrics['loss_mel']:.3f} "
+                    f"kl={metrics['loss_kl']:.3f} d={metrics['loss_d_total']:.3f} "
+                    f"lr={log_payload['lr_g']:.2e} "
+                    f"sps={steps_per_sec:.2f} vram={peak_vram_mb:.0f}MB"
+                )
+                window_start = time.perf_counter()
+                window_steps = 0
+
+            if val_interval > 0 and (step % val_interval == 0 or step == max_steps):
+                val_metrics = run_validation(
+                    autoencoder=autoencoder,
+                    mel_loss_fn=mel_loss_fn,
+                    val_items=val_items,
+                    device=device,
+                    logger=logger,
+                    step=step,
+                    log_originals=not val_logged_orig,
+                )
+                val_logged_orig = True
+                if val_metrics:
+                    val_mel = val_metrics["mel_l1"]
+                    is_best = best_val_mel is None or val_mel < best_val_mel
+                    if is_best:
+                        best_val_mel = val_mel
+                    print(f"  [val step {step}] mel_l1={val_mel:.4f} kl={val_metrics['kl']:.4f}")
+                    if step % ckpt_interval == 0 or step == max_steps or is_best:
+                        save_ae_checkpoint(
+                            ckpt_mgr,
+                            autoencoder,
+                            discriminator,
+                            opt_g,
+                            opt_d,
+                            sched_g,
+                            sched_d,
+                            step=step,
+                            best_metric=best_val_mel,
+                            is_best=is_best,
+                        )
+            elif ckpt_interval > 0 and (step % ckpt_interval == 0 or step == max_steps):
+                save_ae_checkpoint(
+                    ckpt_mgr,
+                    autoencoder,
+                    discriminator,
+                    opt_g,
+                    opt_d,
+                    sched_g,
+                    sched_d,
+                    step=step,
+                    best_metric=best_val_mel,
+                    is_best=False,
+                )
+
+    total_elapsed = max(1e-6, time.perf_counter() - run_start_time)
+    peak_vram_mb = (
+        torch.cuda.max_memory_allocated(device) / (1024.0 * 1024.0)
+        if device.type == "cuda"
+        else 0.0
+    )
+    return {
+        "final_step": step,
+        "steps_done": total_steps_done,
+        "avg_steps_per_sec": total_steps_done / total_elapsed,
+        "peak_vram_mb": peak_vram_mb,
+        "first_metrics": first_metrics or {},
+        "last_metrics": last_metrics,
+        "best_val_mel": best_val_mel,
+        "latest_checkpoint": str(ckpt_mgr.find_latest() or ""),
+    }

@@ -34,8 +34,28 @@ class DataPaths:
         return self.processed / "kazakhtts2"
 
     @property
+    def hifitts_raw(self) -> Path:
+        return self.raw / "hifitts"
+
+    @property
+    def hifitts_archives(self) -> Path:
+        return self.raw / "hifitts_archives"
+
+    @property
+    def hifitts_processed(self) -> Path:
+        return self.processed / "hifitts"
+
+    @property
     def manifests(self) -> Path:
         return self.root / "manifests"
+
+    @property
+    def kazakhtts2_manifests(self) -> Path:
+        return self.manifests / "kazakhtts2"
+
+    @property
+    def hifitts_manifests(self) -> Path:
+        return self.manifests / "hifitts"
 
     @property
     def reports(self) -> Path:
