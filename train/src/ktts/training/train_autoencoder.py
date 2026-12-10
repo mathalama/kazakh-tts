@@ -92,6 +92,36 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def _select_balanced_records(
+    records: list[dict[str, Any]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Select up to `limit` records distributed evenly across speakers."""
+    if limit <= 0 or not records:
+        return []
+    by_speaker: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        spk = str(rec.get("speaker", ""))
+        by_speaker.setdefault(spk, []).append(rec)
+
+    selected: list[dict[str, Any]] = []
+    speakers = list(by_speaker.keys())
+    idx = 0
+    while len(selected) < limit:
+        added = False
+        for spk in speakers:
+            bucket = by_speaker[spk]
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                added = True
+                if len(selected) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
 def _load_fixed_val_items(
     val_manifests: dict[str, str],
     samples_per_manifest: int,
@@ -102,7 +132,7 @@ def _load_fixed_val_items(
         mf_path = _resolve_path(rel_path, data_root)
         if not mf_path.exists():
             continue
-        records = load_manifest(mf_path)[:samples_per_manifest]
+        records = _select_balanced_records(load_manifest(mf_path), samples_per_manifest)
         for rec in records:
             audio_p = _resolve_path(rec["audio_path"], data_root)
             wav, sr = sf.read(str(audio_p), dtype="float32", always_2d=False)

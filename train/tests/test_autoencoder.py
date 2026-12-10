@@ -22,6 +22,7 @@ from ktts.models import (
 )
 from ktts.training.checkpoint import CheckpointManager
 from ktts.training.train_autoencoder import (
+    _select_balanced_records,
     load_ae_checkpoint,
     load_autoencoder_from_checkpoint,
     make_warmup_cosine_scheduler,
@@ -279,3 +280,17 @@ def test_prepare_hifitts_synthetic(tmp_path: Path) -> None:
     assert rec["text"] == "Hello, World! 123"
     assert rec["sample_rate"] == 24000
     assert (tmp_path / rec["audio_path"]).exists()
+
+
+def test_select_balanced_records_across_speakers() -> None:
+    records = (
+        [{"utt_id": f"6097_{i}", "speaker": "6097"} for i in range(10)]
+        + [{"utt_id": f"9017_{i}", "speaker": "9017"} for i in range(10)]
+        + [{"utt_id": f"92_{i}", "speaker": "92"} for i in range(10)]
+    )
+    selected = _select_balanced_records(records, limit=8)
+    assert len(selected) == 8
+    counts: dict[str, int] = {}
+    for rec in selected:
+        counts[rec["speaker"]] = counts.get(rec["speaker"], 0) + 1
+    assert counts == {"6097": 3, "9017": 3, "92": 2}
