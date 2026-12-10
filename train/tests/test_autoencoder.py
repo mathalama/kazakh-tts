@@ -24,10 +24,13 @@ from ktts.training.checkpoint import CheckpointManager
 from ktts.training.train_autoencoder import (
     _select_balanced_records,
     crop_disc_pair,
+    export_encoder_checkpoint,
     load_ae_checkpoint,
     load_autoencoder_from_checkpoint,
+    load_encoder_from_checkpoint,
     make_warmup_cosine_scheduler,
     save_ae_checkpoint,
+    train_autoencoder,
     train_step_autoencoder,
 )
 
@@ -374,3 +377,204 @@ def test_training_step_after_disc_start_with_disc_crop() -> None:
     assert f_d.shape == (2, crop_len)
     assert torch.equal(r_d, r_g)
     assert torch.equal(f_d, f_g)
+
+
+def test_freeze_encoder_keeps_encoder_weights_and_updates_decoder() -> None:
+    torch.manual_seed(11)
+    ae = AudioAutoencoder(_tiny_cfg(25.0))
+    disc = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4, betas=(0.8, 0.9), weight_decay=0.01)
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.9), weight_decay=0.01)
+
+    enc_before = [p.detach().clone() for p in ae.encoder.parameters()]
+    dec_before = [p.detach().clone() for p in ae.decoder.parameters()]
+
+    wav = torch.randn(2, 960 * 4)
+    for step in (0, 1):
+        metrics = train_step_autoencoder(
+            ae,
+            disc,
+            mel_loss_fn,
+            opt_g,
+            opt_d,
+            wav,
+            step=step,
+            disc_start_step=1,
+            freeze_encoder=True,
+        )
+        assert all(math.isfinite(v) for v in metrics.values())
+
+    for p_before, p_after in zip(enc_before, ae.encoder.parameters(), strict=True):
+        assert not p_after.requires_grad
+        assert p_after.grad is None
+        assert torch.equal(p_before, p_after)
+
+    assert any(
+        not torch.equal(p_before, p_after)
+        for p_before, p_after in zip(dec_before, ae.decoder.parameters(), strict=True)
+    )
+
+
+def test_freeze_encoder_checkpoint_and_resume_preserves_frozen_step(tmp_path: Path) -> None:
+    sr = 24000
+    wav_path = tmp_path / "utt.wav"
+    t = np.linspace(0.0, 0.5, int(sr * 0.5), endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.2 * np.sin(2.0 * np.pi * 440.0 * t), sr)
+
+    mf_path = tmp_path / "train.jsonl"
+    rec = {
+        "utt_id": "u1",
+        "speaker": "F1",
+        "audio_path": str(wav_path),
+        "text": "а",
+        "sample_rate": sr,
+        "num_samples": len(t),
+    }
+    mf_path.write_text("\n".join(json.dumps(rec) for _ in range(4)) + "\n", encoding="utf-8")
+
+    def _cfg(max_steps: int, freeze_encoder: bool) -> dict[str, object]:
+        return {
+            "model": {
+                "sample_rate": sr,
+                "n_fft": 960,
+                "hop_length": 240,
+                "win_length": 960,
+                "n_mels": 100,
+                "latent_rate_hz": 25.0,
+                "latent_dim": 8,
+                "encoder_dim": 16,
+                "encoder_intermediate_dim": 32,
+                "encoder_blocks_per_stage": 1,
+                "decoder_dim": 16,
+                "decoder_intermediate_dim": 32,
+                "decoder_num_layers": 1,
+            },
+            "data": {
+                "train_manifests": [str(mf_path)],
+                "val_manifests": {},
+                "segment_samples": 960 * 4,
+                "batch_size": 2,
+                "num_workers": 0,
+            },
+            "loss": {
+                "disc_start_step": 100,
+                "mel_weight": 45.0,
+                "kl_weight": 1e-3,
+            },
+            "training": {
+                "seed": 42,
+                "max_steps": max_steps,
+                "warmup_steps": 1,
+                "lr": 2e-4,
+                "betas": [0.8, 0.9],
+                "bf16": False,
+                "log_interval": 10,
+                "val_interval": 0,
+                "checkpoint_interval": 1,
+                "keep_last_checkpoints": 2,
+                "freeze_encoder": freeze_encoder,
+            },
+        }
+
+    run_dir = tmp_path / "run"
+
+    # 1. Train 2 steps unfrozen
+    train_autoencoder(_cfg(max_steps=2, freeze_encoder=False), run_dir=run_dir, device_str="cpu")
+    ckpt_step2 = torch.load(
+        run_dir / "checkpoints" / "latest.pt", map_location="cpu", weights_only=False
+    )
+    assert ckpt_step2["step"] == 2
+    assert ckpt_step2["extra"]["encoder_frozen"] is False
+    assert ckpt_step2["extra"]["encoder_frozen_since_step"] is None
+    enc_step2 = {k: v.clone() for k, v in ckpt_step2["model"].items() if k.startswith("encoder.")}
+
+    # 2. Resume with freeze_encoder=True to step 4
+    train_autoencoder(
+        _cfg(max_steps=4, freeze_encoder=True), run_dir=run_dir, resume=True, device_str="cpu"
+    )
+    ckpt_step4 = torch.load(
+        run_dir / "checkpoints" / "latest.pt", map_location="cpu", weights_only=False
+    )
+    assert ckpt_step4["step"] == 4
+    assert ckpt_step4["extra"]["encoder_frozen"] is True
+    assert ckpt_step4["extra"]["encoder_frozen_since_step"] == 2
+    for k, v in enc_step2.items():
+        assert torch.equal(v, ckpt_step4["model"][k])
+
+    # 3. Resume again with freeze_encoder=True to step 6 -> keeps original frozen_since_step=2
+    train_autoencoder(
+        _cfg(max_steps=6, freeze_encoder=True), run_dir=run_dir, resume=True, device_str="cpu"
+    )
+    ckpt_step6 = torch.load(
+        run_dir / "checkpoints" / "latest.pt", map_location="cpu", weights_only=False
+    )
+    assert ckpt_step6["step"] == 6
+    assert ckpt_step6["extra"]["encoder_frozen"] is True
+    assert ckpt_step6["extra"]["encoder_frozen_since_step"] == 2
+    for k, v in enc_step2.items():
+        assert torch.equal(v, ckpt_step6["model"][k])
+
+    # 4. Resume unfrozen works cleanly too
+    train_autoencoder(
+        _cfg(max_steps=7, freeze_encoder=False), run_dir=run_dir, resume=True, device_str="cpu"
+    )
+    ckpt_step7 = torch.load(
+        run_dir / "checkpoints" / "latest.pt", map_location="cpu", weights_only=False
+    )
+    assert ckpt_step7["step"] == 7
+    assert ckpt_step7["extra"]["encoder_frozen"] is False
+    assert ckpt_step7["extra"]["encoder_frozen_since_step"] is None
+
+
+def test_export_and_load_encoder_matches_full_autoencoder(tmp_path: Path) -> None:
+    torch.manual_seed(99)
+    cfg = _tiny_cfg(25.0)
+    ae = AudioAutoencoder(cfg)
+    ae.eval()
+    disc = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4)
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4)
+    sched_g = make_warmup_cosine_scheduler(opt_g, warmup_steps=5, max_steps=20)
+    sched_d = make_warmup_cosine_scheduler(opt_d, warmup_steps=5, max_steps=20)
+
+    mgr = CheckpointManager(tmp_path / "ckpts")
+    ckpt_path = save_ae_checkpoint(
+        mgr,
+        ae,
+        disc,
+        opt_g,
+        opt_d,
+        sched_g,
+        sched_d,
+        step=120,
+        encoder_frozen=True,
+        encoder_frozen_since_step=80,
+    )
+
+    out_path = tmp_path / "exported_encoder.pt"
+    info = export_encoder_checkpoint(ckpt_path, out_path)
+    assert info["step"] == 120
+    assert info["encoder_frozen"] is True
+    assert info["encoder_frozen_since_step"] == 80
+    assert out_path.exists()
+
+    encoder, meta = load_encoder_from_checkpoint(out_path)
+    assert meta["step"] == 120
+    assert meta["encoder_frozen"] is True
+    assert meta["encoder_frozen_since_step"] == 80
+
+    wav = torch.randn(2, 960 * 5)
+    with torch.no_grad():
+        mean_full, logvar_full = ae.encode(wav)
+        mean_exp, logvar_exp = encoder(wav)
+    assert torch.equal(mean_full, mean_exp)
+    assert torch.equal(logvar_full, logvar_exp)
