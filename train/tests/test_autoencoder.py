@@ -23,6 +23,7 @@ from ktts.models import (
 from ktts.training.checkpoint import CheckpointManager
 from ktts.training.train_autoencoder import (
     _select_balanced_records,
+    crop_disc_pair,
     load_ae_checkpoint,
     load_autoencoder_from_checkpoint,
     make_warmup_cosine_scheduler,
@@ -294,3 +295,82 @@ def test_select_balanced_records_across_speakers() -> None:
     for rec in selected:
         counts[rec["speaker"]] = counts.get(rec["speaker"], 0) + 1
     assert counts == {"6097": 3, "9017": 3, "92": 2}
+
+
+def test_crop_disc_pair_aligned_and_noop() -> None:
+    torch.manual_seed(123)
+    batch_size, total_len, crop_len = 8, 1000, 256
+    base = torch.arange(total_len, dtype=torch.float32).unsqueeze(0).repeat(batch_size, 1)
+    real = base + torch.arange(batch_size, dtype=torch.float32).unsqueeze(1) * 10000.0
+    fake = real * 2.0 + 0.5
+
+    # None or >= total_len returns inputs without cropping
+    r_none, f_none = crop_disc_pair(real, fake, None)
+    assert r_none.shape == real.shape and torch.equal(r_none, real)
+    assert f_none.shape == fake.shape and torch.equal(f_none, fake)
+
+    r_full, f_full = crop_disc_pair(real, fake, total_len)
+    assert r_full.shape == real.shape and torch.equal(r_full, real)
+    assert f_full.shape == fake.shape and torch.equal(f_full, fake)
+
+    # Cropped windows have expected length and identical per-item offsets for real and fake
+    r_crop, f_crop = crop_disc_pair(real, fake, crop_len)
+    assert r_crop.shape == (batch_size, crop_len)
+    assert f_crop.shape == (batch_size, crop_len)
+    assert torch.equal(f_crop, r_crop * 2.0 + 0.5)
+
+    starts: list[int] = []
+    for b in range(batch_size):
+        start = int(r_crop[b, 0].item() - b * 10000.0)
+        assert 0 <= start <= total_len - crop_len
+        assert torch.equal(r_crop[b], real[b, start : start + crop_len])
+        assert torch.equal(f_crop[b], fake[b, start : start + crop_len])
+        starts.append(start)
+    assert len(set(starts)) > 1
+
+
+def test_training_step_after_disc_start_with_disc_crop() -> None:
+    torch.manual_seed(0)
+    ae = AudioAutoencoder(_tiny_cfg(12.5))
+    disc = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+    )
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.9))
+
+    wav = torch.randn(2, 1920 * 4)
+    crop_len = 2048
+
+    seen_mpd_inputs: list[tuple[torch.Tensor, torch.Tensor]] = []
+    orig_mpd_forward = disc.mpd.forward
+
+    def _spy_mpd(y: torch.Tensor, y_hat: torch.Tensor):
+        seen_mpd_inputs.append((y.detach().clone(), y_hat.detach().clone()))
+        return orig_mpd_forward(y, y_hat)
+
+    disc.mpd.forward = _spy_mpd  # type: ignore[method-assign]
+
+    metrics = train_step_autoencoder(
+        ae,
+        disc,
+        mel_loss_fn,
+        opt_g,
+        opt_d,
+        wav,
+        step=1,
+        disc_start_step=1,
+        disc_segment_samples=crop_len,
+    )
+    assert metrics["loss_d_total"] > 0.0
+    assert all(math.isfinite(v) for v in metrics.values())
+
+    # Discriminator step and generator step saw the exact same cropped windows
+    assert len(seen_mpd_inputs) == 2
+    (r_d, f_d), (r_g, f_g) = seen_mpd_inputs
+    assert r_d.shape == (2, crop_len)
+    assert f_d.shape == (2, crop_len)
+    assert torch.equal(r_d, r_g)
+    assert torch.equal(f_d, f_g)
