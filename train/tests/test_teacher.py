@@ -1,0 +1,394 @@
+"""Unit tests for aligner, MAS, teacher model, EMA checkpoints, and data extraction."""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+import torch
+
+from ktts.data.prepare import Alphabet
+from ktts.data.teacher_data import (
+    BucketBatchSampler,
+    TeacherDataset,
+    collate_teacher_batch,
+    text_to_ids,
+)
+from ktts.models.aligner import (
+    AlignerConfig,
+    AlignerMelExtractor,
+    AlignmentModel,
+    monotonic_alignment_search,
+)
+from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig
+from ktts.models.teacher import (
+    TeacherConfig,
+    TeacherModel,
+    expand_by_durations_4x,
+    sample_span_mask,
+)
+from ktts.training.checkpoint import CheckpointManager
+from ktts.training.train_aligner import train_step_aligner
+from ktts.training.train_autoencoder import make_warmup_cosine_scheduler
+from ktts.training.train_teacher import (
+    load_teacher_checkpoint,
+    load_teacher_from_checkpoint,
+    save_teacher_checkpoint,
+    train_step_teacher,
+)
+
+
+def _tiny_teacher_cfg(t_sampling: str = "logit_normal") -> TeacherConfig:
+    return TeacherConfig(
+        vocab_size=52,
+        pad_id=0,
+        latent_dim=8,
+        frames_per_latent=4,
+        text_dim=32,
+        text_layers=2,
+        text_heads=4,
+        text_ffn_mult=2,
+        dit_dim=32,
+        dit_layers=4,
+        dit_heads=4,
+        dit_ffn_mult=2,
+        conv_pos_kernel=7,
+        conv_pos_layers=2,
+        dur_dim=32,
+        dur_layers=2,
+        dur_heads=4,
+        dur_ffn_mult=2,
+        t_sampling=t_sampling,
+    )
+
+
+def test_mas_monotonic_sum_and_diagonal() -> None:
+    # 1. Explicit diagonal-max matrix (T=12, L=4 -> 3 frames per char)
+    t_len, l_len = 12, 4
+    scores = torch.full((1, t_len, l_len), -5.0)
+    for t in range(t_len):
+        k = t // 3
+        scores[0, t, k] = 0.0
+
+    hard = monotonic_alignment_search(
+        scores,
+        text_lens=torch.tensor([l_len]),
+        mel_lens=torch.tensor([t_len]),
+    )
+    durs = hard.sum(dim=1).long()[0]
+    assert durs.tolist() == [3, 3, 3, 3]
+    assert int(durs.sum().item()) == t_len
+
+    # 2. Random batched scores with variable lengths
+    torch.manual_seed(0)
+    log_attn = torch.log_softmax(torch.randn(3, 20, 6), dim=-1)
+    text_lens = torch.tensor([4, 6, 3])
+    mel_lens = torch.tensor([15, 20, 10])
+    hard_b = monotonic_alignment_search(log_attn, text_lens, mel_lens)
+    for b in range(3):
+        tl = int(text_lens[b].item())
+        ml = int(mel_lens[b].item())
+        d = hard_b[b, :ml, :tl].sum(dim=0).long()
+        assert int(d.sum().item()) == ml
+        assert torch.all(d >= 1)
+        # Check monotonicity: argmax index never decreases
+        path = hard_b[b, :ml, :tl].argmax(dim=-1)
+        assert torch.all(path[1:] >= path[:-1])
+        assert int(path[0].item()) == 0
+        assert int(path[-1].item()) == tl - 1
+
+
+def test_aligner_ctc_loss_and_two_steps() -> None:
+    torch.manual_seed(1)
+    cfg = AlignerConfig(vocab_size=52, dim=32, n_mels=80)
+    model = AlignmentModel(cfg)
+    mel_ext = AlignerMelExtractor(cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+
+    wav = torch.randn(2, 240 * 32)
+    batch = {
+        "wav": wav,
+        "text_ids": torch.tensor([[3, 4, 5, 6, 7, 0], [8, 9, 10, 11, 12, 13]], dtype=torch.long),
+        "text_lens": torch.tensor([5, 6], dtype=torch.long),
+        "mel_lens": torch.tensor([28, 32], dtype=torch.long),
+    }
+
+    m0 = train_step_aligner(model, mel_ext, opt, batch, step=0, prior_end_step=10, bin_start_step=1)
+    assert math.isfinite(m0["loss_ctc"]) and m0["loss_ctc"] > 0.0
+    assert m0["loss_bin"] == 0.0
+
+    m1 = train_step_aligner(model, mel_ext, opt, batch, step=1, prior_end_step=10, bin_start_step=1)
+    assert all(math.isfinite(v) for v in m1.values())
+    assert m1["loss_bin"] > 0.0
+
+    mel = mel_ext(wav[0:1]).squeeze(0)
+    durs = model.durations(batch["text_ids"][0, :5], mel)
+    assert durs.shape == (5,)
+    assert int(durs.sum().item()) == mel.shape[-1]
+    assert torch.all(durs >= 1)
+
+
+def test_text_to_ids_wrapper() -> None:
+    alphabet = Alphabet.default()
+    ids = text_to_ids("Сәлем, әлем!", alphabet)
+    assert len(ids) > 0
+    assert alphabet.unk_id not in ids
+
+    with pytest.raises(ValueError, match="disfluency"):
+        text_to_ids("Кіші (көк) сөз", alphabet)
+    with pytest.raises(ValueError, match="bad_chars"):
+        text_to_ids("123 теңге", alphabet)
+    with pytest.raises(ValueError, match="empty_text"):
+        text_to_ids("...", alphabet)
+
+
+def test_expand_and_fold_4x_preserves_short_chars() -> None:
+    # 4 distinct chars with durations [1, 2, 1, 4] -> total 8 frames = 2 latent frames
+    text_ids = torch.tensor([[10, 11, 12, 13]], dtype=torch.long)
+    text_lens = torch.tensor([4], dtype=torch.long)
+    durations = torch.tensor([[1, 2, 1, 4]], dtype=torch.long)
+
+    # Distinct unit vectors for each char
+    text_enc = torch.eye(4, dtype=torch.float32).unsqueeze(0)  # (1, 4, 4)
+    folded, char_targets, lat_lens = expand_by_durations_4x(
+        text_enc, text_ids, durations, text_lens, frames_per_latent=4
+    )
+    assert lat_lens.tolist() == [2]
+    assert folded.shape == (1, 2, 16)
+    assert char_targets.shape == (1, 2, 4)
+    # First latent frame contains all 3 short chars [10, 11, 11, 12]
+    assert char_targets[0, 0].tolist() == [10, 11, 11, 12]
+    assert char_targets[0, 1].tolist() == [13, 13, 13, 13]
+    # Verify folded embeddings match sub-frames without losing any short char
+    sub0 = folded[0, 0].view(4, 4)
+    assert torch.equal(sub0[0], text_enc[0, 0])
+    assert torch.equal(sub0[1], text_enc[0, 1])
+    assert torch.equal(sub0[2], text_enc[0, 1])
+    assert torch.equal(sub0[3], text_enc[0, 2])
+
+
+def test_span_mask_bounds_and_masked_loss_only() -> None:
+    torch.manual_seed(7)
+    lengths = torch.tensor([20, 30, 15, 40])
+    mask = sample_span_mask(lengths, max_len=40, min_ratio=0.7, max_ratio=1.0, p_full_mask=0.0)
+    for b in range(4):
+        valid_len = int(lengths[b].item())
+        m_valid = mask[b, :valid_len]
+        m_pad = mask[b, valid_len:]
+        assert not torch.any(m_pad)
+        n_masked = int(m_valid.sum().item())
+        assert int(round(0.7 * valid_len)) <= n_masked <= valid_len
+        # Contiguous span check
+        idx = torch.nonzero(m_valid, as_tuple=False).squeeze(-1)
+        assert int(idx[-1].item() - idx[0].item() + 1) == n_masked
+
+
+@pytest.mark.parametrize("t_sampling", ["logit_normal", "uniform"])
+def test_teacher_training_steps_aux_and_sampling(t_sampling: str) -> None:
+    torch.manual_seed(3)
+    cfg = _tiny_teacher_cfg(t_sampling=t_sampling)
+    model = TeacherModel(cfg)
+    ema = copy.deepcopy(model)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+    batch = {
+        "text_ids": torch.tensor([[3, 4, 5, 6, 0], [7, 8, 9, 10, 11]], dtype=torch.long),
+        "text_lens": torch.tensor([4, 5], dtype=torch.long),
+        "durations": torch.tensor([[4, 4, 4, 4, 0], [4, 4, 4, 4, 4]], dtype=torch.long),
+        "latents": torch.randn(2, 5, cfg.latent_dim),
+        "latent_lens": torch.tensor([4, 5], dtype=torch.long),
+    }
+
+    m0 = train_step_teacher(model, ema, opt, batch, step=0, aux_weight=0.1, aux_off_step=10)
+    assert all(math.isfinite(v) for v in m0.values())
+    assert m0["loss_aux"] > 0.0
+    assert 0.0 <= m0["aux_acc"] <= 1.0
+
+    # After aux_off_step, aux loss is disabled
+    m1 = train_step_teacher(model, ema, opt, batch, step=10, aux_weight=0.1, aux_off_step=10)
+    assert all(math.isfinite(v) for v in m1.values())
+    assert m1["loss_aux"] == 0.0
+
+    # Sampling without prompt
+    model.eval()
+    z_out, z_lens = model.sample(
+        batch["text_ids"], batch["text_lens"], batch["durations"], n_steps=4, cfg_scale=2.0
+    )
+    assert z_out.shape == (2, 5, cfg.latent_dim)
+    assert z_lens.tolist() == [4, 5]
+    assert torch.isfinite(z_out).all()
+
+    # Sampling with prompt
+    z_p, z_p_lens = model.sample(
+        batch["text_ids"],
+        batch["text_lens"],
+        batch["durations"],
+        prompt_latents=torch.randn(2, 2, cfg.latent_dim),
+        prompt_latent_lens=torch.tensor([2, 2]),
+        n_steps=4,
+        cfg_scale=2.0,
+    )
+    assert z_p.shape == (2, 5, cfg.latent_dim)
+    assert z_p_lens.tolist() == [4, 5]
+
+
+def test_duration_predictor_bounds_and_prompt_preservation() -> None:
+    torch.manual_seed(5)
+    cfg = _tiny_teacher_cfg()
+    model = TeacherModel(cfg)
+    model.eval()
+
+    text_ids = torch.tensor([[3, 4, 5, 6, 7, 0]], dtype=torch.long)
+    text_lens = torch.tensor([5], dtype=torch.long)
+    pred = model.duration_predictor.predict(text_ids, text_lens)
+    assert pred.shape == (1, 6)
+    assert torch.all(pred[0, :5] >= 1)
+    assert int(pred[0, 5].item()) == 0
+
+    prompt_durs = torch.tensor([[6, 8, 0, 0, 0, 0]], dtype=torch.long)
+    prompt_lens = torch.tensor([2], dtype=torch.long)
+    pred_p = model.duration_predictor.predict(
+        text_ids, text_lens, prompt_durations=prompt_durs, prompt_lens=prompt_lens
+    )
+    assert pred_p[0, :2].tolist() == [6, 8]
+    assert torch.all(pred_p[0, 2:5] >= 1)
+
+
+def test_teacher_checkpoint_with_ema_save_and_load(tmp_path: Path) -> None:
+    torch.manual_seed(9)
+    cfg = _tiny_teacher_cfg()
+    model = TeacherModel(cfg)
+    ema = copy.deepcopy(model)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    sched = make_warmup_cosine_scheduler(opt, warmup_steps=2, max_steps=10)
+
+    batch = {
+        "text_ids": torch.tensor([[3, 4, 5, 6]], dtype=torch.long),
+        "text_lens": torch.tensor([4], dtype=torch.long),
+        "durations": torch.tensor([[4, 4, 4, 4]], dtype=torch.long),
+        "latents": torch.randn(1, 4, cfg.latent_dim),
+        "latent_lens": torch.tensor([4], dtype=torch.long),
+    }
+    train_step_teacher(model, ema, opt, batch, step=0, ema_decay=0.9)
+    sched.step()
+
+    mgr = CheckpointManager(tmp_path / "ckpts")
+    ckpt = save_teacher_checkpoint(mgr, model, ema, opt, sched, step=17, best_metric=0.45)
+
+    model2 = TeacherModel(cfg)
+    ema2 = TeacherModel(cfg)
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+    sched2 = make_warmup_cosine_scheduler(opt2, warmup_steps=2, max_steps=10)
+    step, best = load_teacher_checkpoint(mgr, model2, ema2, opt2, sched2)
+    assert step == 17
+    assert best == pytest.approx(0.45)
+    for p1, p2 in zip(model.parameters(), model2.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+    for p1, p2 in zip(ema.parameters(), ema2.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+    ema_inf, inf_step, _ = load_teacher_from_checkpoint(ckpt, use_ema=True)
+    assert inf_step == 17
+    for p1, p2 in zip(ema.parameters(), ema_inf.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+
+def test_extract_teacher_data_synthetic(tmp_path: Path) -> None:
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from extract_teacher_data import extract_teacher_dataset
+
+    sr = 24000
+    alphabet = Alphabet.default()
+    alpha_path = tmp_path / "alphabet.json"
+    alphabet.save(alpha_path)
+
+    # Create tiny exported encoder (as produced by scripts/export_encoder.py)
+    ae_cfg = AutoencoderConfig(
+        latent_rate_hz=25.0,
+        latent_dim=8,
+        encoder_dim=16,
+        encoder_intermediate_dim=32,
+        encoder_blocks_per_stage=1,
+        decoder_dim=16,
+        decoder_intermediate_dim=32,
+        decoder_num_layers=1,
+    )
+    ae = AudioAutoencoder(ae_cfg)
+    enc_path = tmp_path / "encoder.pt"
+    torch.save(
+        {
+            "encoder": ae.encoder.state_dict(),
+            "model_config": asdict(ae_cfg),
+            "step": 72000,
+            "encoder_frozen": True,
+            "encoder_frozen_since_step": 72000,
+        },
+        enc_path,
+    )
+
+    # Create tiny aligner checkpoint
+    al_cfg = AlignerConfig(vocab_size=len(alphabet.tokens), dim=16)
+    aligner = AlignmentModel(al_cfg)
+    al_path = tmp_path / "aligner.pt"
+    torch.save(
+        {"step": 500, "model": aligner.state_dict(), "extra": {"model_config": asdict(al_cfg)}},
+        al_path,
+    )
+
+    # Latent stats
+    stats_path = tmp_path / "latent_stats.json"
+    stats_path.write_text(
+        json.dumps({"mean": [0.0] * 8, "std": [1.0] * 8}),
+        encoding="utf-8",
+    )
+
+    # Synthetic wav (non-multiple of 960 to verify truncation)
+    wav_path = tmp_path / "utt1.wav"
+    n_samples = 960 * 6 + 137
+    t = np.linspace(0.0, n_samples / sr, n_samples, endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.1 * np.sin(2.0 * np.pi * 300.0 * t), sr)
+
+    mf_path = tmp_path / "train.jsonl"
+    rec = {
+        "utt_id": "u1",
+        "speaker": "F1",
+        "audio_path": str(wav_path),
+        "text": "сәлем",
+        "sample_rate": sr,
+        "num_samples": n_samples,
+    }
+    mf_path.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "teacher_out"
+    meta = extract_teacher_dataset(
+        encoder_path=enc_path,
+        aligner_path=al_path,
+        latent_stats_path=stats_path,
+        alphabet_path=alpha_path,
+        manifests={"train": mf_path},
+        output_dir=out_dir,
+        device="cpu",
+        show_progress=False,
+    )
+    assert meta["encoder_frozen_since_step"] == 72000
+    assert meta["total_written"] == 1
+
+    ds = TeacherDataset(out_dir / "train.jsonl", alphabet, teacher_dir=out_dir)
+    assert len(ds) == 1
+    item = ds[0]
+    assert item["latents"].shape == (6, 8)
+    assert int(item["durations"].sum().item()) == 4 * 6
+
+    sampler = BucketBatchSampler(ds.lengths, max_frames_per_batch=100, shuffle=False)
+    batch = collate_teacher_batch([ds[i] for i in next(iter(sampler))])
+    assert batch["latents"].shape == (1, 6, 8)
