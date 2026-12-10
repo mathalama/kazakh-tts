@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from ktts.training.checkpoint import CheckpointManager
@@ -71,3 +72,36 @@ def test_checkpoint_save_rotate_and_resume(tmp_path: Path) -> None:
     assert torch.allclose(model.bias, model2.bias)
     assert sched2.get_last_lr() == sched.get_last_lr()
     assert torch.allclose(torch.randn(2, 2), expected_next_rand)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_checkpoint_save_and_load_cuda_map_location(tmp_path: Path) -> None:
+    ckpt_dir = tmp_path / "ckpts_cuda"
+    mgr = CheckpointManager(ckpt_dir, keep_last=2)
+
+    device = torch.device("cuda")
+    torch.manual_seed(123)
+    torch.cuda.manual_seed_all(123)
+    model = torch.nn.Linear(4, 2).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+
+    x = torch.randn(3, 4, device=device)
+    loss = model(x).pow(2).mean()
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+    mgr.save(model=model, step=5, optimizer=opt)
+
+    expected_cpu_rand = torch.randn(2, 2)
+    expected_cuda_rand = torch.randn(2, 2, device=device)
+
+    model2 = torch.nn.Linear(4, 2).to(device)
+    opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-2)
+    state = mgr.load(model2, optimizer=opt2, map_location="cuda", restore_rng=True)
+
+    assert state.step == 5
+    assert torch.allclose(model.weight, model2.weight)
+    assert torch.allclose(model.bias, model2.bias)
+    assert torch.allclose(torch.randn(2, 2), expected_cpu_rand)
+    assert torch.allclose(torch.randn(2, 2, device=device), expected_cuda_rand)
