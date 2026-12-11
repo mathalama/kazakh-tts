@@ -36,7 +36,7 @@ loss:
   gan_weight: 1.0
   fm_weight: 1.0
   mrd_weight: 0.1
-  complex_stft_weight: 0.1
+  complex_stft_weight: 1.0
   kl_weight: 0.001
   disc_start_step: 5000
   disc_segment_samples: 16384
