@@ -20,11 +20,13 @@ from ktts.data.teacher_data import (
     BucketBatchSampler,
     TeacherDataset,
     collate_teacher_batch,
+    load_exclude_list,
 )
 from ktts.models.autoencoder import AudioAutoencoder
 from ktts.models.teacher import TeacherConfig, TeacherModel
 from ktts.training.checkpoint import CheckpointManager
 from ktts.training.logging import ExperimentLogger
+from ktts.training.schedule import make_wsd_scheduler
 from ktts.training.train_autoencoder import (
     load_autoencoder_from_checkpoint,
     make_warmup_cosine_scheduler,
@@ -58,7 +60,70 @@ def build_teacher_config(model_cfg: dict[str, Any]) -> TeacherConfig:
         t_sampling=str(model_cfg.get("t_sampling", "logit_normal")),
         t_mean=float(model_cfg.get("t_mean", 0.0)),
         t_std=float(model_cfg.get("t_std", 1.0)),
+        num_speakers=int(model_cfg.get("num_speakers", 0)),
+        p_speaker_drop=float(model_cfg.get("p_speaker_drop", 0.2)),
     )
+
+
+def resolve_speaker_id(speaker_name: str | None, speakers: list[str] | None) -> int | None:
+    """Resolve speaker name to 1-based embedding index (None -> unknown/0)."""
+    if speaker_name is None:
+        return None
+    if not speakers:
+        raise ValueError(f"Speaker {speaker_name!r} requested, but checkpoint has no speaker list.")
+    if speaker_name not in speakers:
+        raise ValueError(f"Unknown speaker {speaker_name!r}; available: {speakers}")
+    return speakers.index(speaker_name) + 1
+
+
+def build_teacher_scheduler(
+    optimizer: torch.optim.Optimizer,
+    lr_schedule: str,
+    warmup_steps: int,
+    max_steps: int,
+    decay_steps: int = 0,
+    min_lr_ratio: float = 0.0,
+    start_step: int = 0,
+    base_lr: float | None = None,
+) -> tuple[torch.optim.lr_scheduler.LambdaLR, int | None]:
+    """Build cosine or WSD scheduler from current config, positioned at start_step."""
+    if base_lr is not None:
+        for pg in optimizer.param_groups:
+            pg["lr"] = base_lr
+            pg["initial_lr"] = base_lr
+    elif start_step > 0:
+        for pg in optimizer.param_groups:
+            pg.setdefault("initial_lr", pg["lr"])
+
+    last_epoch = int(start_step) - 1
+    if lr_schedule == "wsd":
+        warmup = max(0, int(warmup_steps))
+        total = max(1, int(max_steps))
+        decay = max(0, int(decay_steps))
+        decay_start = max(warmup, total - decay)
+        sched = make_wsd_scheduler(
+            optimizer,
+            warmup_steps=warmup,
+            max_steps=total,
+            decay_steps=decay,
+            min_lr_ratio=min_lr_ratio,
+            last_epoch=last_epoch,
+        )
+        return sched, decay_start
+    if lr_schedule == "cosine":
+        sched = make_warmup_cosine_scheduler(
+            optimizer, warmup_steps=warmup_steps, max_steps=max_steps, min_lr_ratio=min_lr_ratio
+        )
+        if start_step > 0:
+            if base_lr is not None:
+                for pg in optimizer.param_groups:
+                    pg["lr"] = base_lr
+                    pg["initial_lr"] = base_lr
+            sched = torch.optim.lr_scheduler.LambdaLR(
+                optimizer, sched.lr_lambdas[0], last_epoch=last_epoch
+            )
+        return sched, None
+    raise ValueError(f"Unknown lr_schedule: {lr_schedule!r} (expected 'cosine' or 'wsd')")
 
 
 def _resolve_path(path_str: str | Path, data_root: Path | None) -> Path:
@@ -99,6 +164,9 @@ def save_teacher_checkpoint(
     best_metric: float | None = None,
     is_best: bool = False,
     latent_stats_path: str | None = None,
+    speakers: list[str] | None = None,
+    sampler_epoch: int | None = None,
+    batch_in_epoch: int | None = None,
 ) -> Path:
     extra: dict[str, Any] = {
         "model_config": asdict(model.cfg),
@@ -106,6 +174,12 @@ def save_teacher_checkpoint(
     }
     if latent_stats_path is not None:
         extra["latent_stats_path"] = latent_stats_path
+    if speakers is not None:
+        extra["speakers"] = list(speakers)
+    if sampler_epoch is not None:
+        extra["sampler_epoch"] = int(sampler_epoch)
+    if batch_in_epoch is not None:
+        extra["batch_in_epoch"] = int(batch_in_epoch)
     return ckpt_mgr.save(
         model=model,
         step=step,
@@ -126,7 +200,8 @@ def load_teacher_checkpoint(
     path: Path | None = None,
     map_location: str | torch.device = "cpu",
     restore_rng: bool = True,
-) -> tuple[int, float | None]:
+    return_extra: bool = False,
+) -> tuple[int, float | None] | tuple[int, float | None, dict[str, Any]]:
     state = ckpt_mgr.load(
         model=model,
         path=path,
@@ -137,6 +212,8 @@ def load_teacher_checkpoint(
     )
     if state.step > 0 and ema_model is not None and "ema" in state.extra:
         ema_model.load_state_dict(state.extra["ema"])
+    if return_extra:
+        return state.step, state.best_metric, state.extra
     return state.step, state.best_metric
 
 
@@ -186,6 +263,7 @@ def train_step_teacher(
             durations=batch["durations"],
             latents=latents,
             latent_lens=batch["latent_lens"],
+            speaker_ids=batch.get("speaker_ids"),
             dur_weight=dur_weight,
             aux_weight=aux_weight,
             use_aux=use_aux,
@@ -220,6 +298,7 @@ def synthesize_from_ids(
     prompt_ids: list[int] | None = None,
     prompt_durations: torch.Tensor | None = None,
     prompt_latents: torch.Tensor | None = None,
+    speaker_id: int | None = None,
     n_steps: int = 32,
     cfg_scale: float = 2.0,
     sway_coef: float = 0.0,
@@ -253,7 +332,7 @@ def synthesize_from_ids(
         p_durs_pad[0, : len(prompt_ids)] = prompt_durations.to(dev)
 
         pred_durs = teacher.duration_predictor.predict(
-            ids_t, lens_t, prompt_durations=p_durs_pad, prompt_lens=p_len_chars
+            ids_t, lens_t, prompt_durations=p_durs_pad, prompt_lens=p_len_chars, speaker=speaker_id
         )
         p_lat = prompt_latents.to(dev).unsqueeze(0)  # (1, T_p, C)
         p_lat_len = torch.tensor([prompt_latents.shape[0]], dtype=torch.long, device=dev)
@@ -263,6 +342,7 @@ def synthesize_from_ids(
             pred_durs,
             prompt_latents=p_lat,
             prompt_latent_lens=p_lat_len,
+            speaker=speaker_id,
             n_steps=n_steps,
             cfg_scale=cfg_scale,
             sway_coef=sway_coef,
@@ -276,11 +356,12 @@ def synthesize_from_ids(
     else:
         ids_t = torch.tensor(target_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(target_ids)], dtype=torch.long, device=dev)
-        pred_durs = teacher.duration_predictor.predict(ids_t, lens_t)
+        pred_durs = teacher.duration_predictor.predict(ids_t, lens_t, speaker=speaker_id)
         z_target, _ = teacher.sample(
             ids_t,
             lens_t,
             pred_durs,
+            speaker=speaker_id,
             n_steps=n_steps,
             cfg_scale=cfg_scale,
             sway_coef=sway_coef,
@@ -379,6 +460,9 @@ def run_teacher_validation(
                 durations=batch["durations"].to(device, non_blocking=True),
                 latents=batch["latents"].to(device, non_blocking=True),
                 latent_lens=batch["latent_lens"].to(device, non_blocking=True),
+                speaker_ids=batch["speaker_ids"].to(device, non_blocking=True)
+                if "speaker_ids" in batch
+                else None,
                 dur_weight=dur_weight,
                 aux_weight=aux_weight,
                 use_aux=use_aux,
@@ -396,6 +480,7 @@ def run_teacher_validation(
             p_durs = prompt_item["durations"]
             p_lats = prompt_item["latents"]
             for i, item in enumerate(with_prompt_items):
+                spk_id = item.get("speaker_id") if ema_model.speaker_emb is not None else None
                 wav, _, _ = synthesize_from_ids(
                     ema_model,
                     item["text_ids"].tolist(),
@@ -405,6 +490,7 @@ def run_teacher_validation(
                     prompt_ids=p_ids,
                     prompt_durations=p_durs,
                     prompt_latents=p_lats,
+                    speaker_id=spk_id,
                     n_steps=sample_steps,
                     cfg_scale=cfg_scale,
                     seed=100 + i,
@@ -415,12 +501,14 @@ def run_teacher_validation(
 
         if without_prompt_items:
             for i, item in enumerate(without_prompt_items):
+                spk_id = item.get("speaker_id") if ema_model.speaker_emb is not None else None
                 wav, _, _ = synthesize_from_ids(
                     ema_model,
                     item["text_ids"].tolist(),
                     autoencoder,
                     ch_mean,
                     ch_std,
+                    speaker_id=spk_id,
                     n_steps=sample_steps,
                     cfg_scale=cfg_scale,
                     seed=200 + i,
@@ -467,10 +555,11 @@ def train_teacher(
     )
     alphabet = Alphabet.load(alphabet_path)
 
-    model_dict = dict(config["model"])
-    model_dict["vocab_size"] = len(alphabet.tokens)
-    model_dict["pad_id"] = alphabet.pad_id
-    model_cfg = build_teacher_config(model_dict)
+    exclude_ids: set[str] | None = None
+    exclude_list_str = data_cfg.get("exclude_list")
+    if exclude_list_str:
+        exclude_path = _resolve_path(exclude_list_str, data_root)
+        exclude_ids = load_exclude_list(exclude_path)
 
     max_lat_frames = data_cfg.get("max_latent_frames")
     max_lat_int = int(max_lat_frames) if max_lat_frames is not None else None
@@ -479,24 +568,51 @@ def train_teacher(
         alphabet=alphabet,
         teacher_dir=teacher_dir,
         max_latent_frames=max_lat_int,
+        exclude_ids=exclude_ids,
     )
+    speakers = train_ds.speakers
     val_ds = TeacherDataset(
         manifest_path=teacher_dir / "val.jsonl",
         alphabet=alphabet,
         teacher_dir=teacher_dir,
         max_latent_frames=max_lat_int,
+        speakers=speakers,
     )
+
+    model_dict = dict(config["model"])
+    cfg_vocab_size = model_dict.get("vocab_size")
+    if cfg_vocab_size is None:
+        model_dict["vocab_size"] = len(alphabet.tokens)
+    else:
+        cfg_vocab_size = int(cfg_vocab_size)
+        if cfg_vocab_size < len(alphabet.tokens):
+            raise ValueError(
+                f"model.vocab_size ({cfg_vocab_size}) < alphabet size ({len(alphabet.tokens)})"
+            )
+        model_dict["vocab_size"] = cfg_vocab_size
+    model_dict["pad_id"] = alphabet.pad_id
+    if "num_speakers" not in model_dict:
+        model_dict["num_speakers"] = len(speakers)
+    model_cfg = build_teacher_config(model_dict)
 
     max_frames_per_batch = int(data_cfg.get("max_frames_per_batch", 4000))
     num_workers = int(data_cfg.get("num_workers", 4))
     seed = int(train_cfg.get("seed", 42))
     collate_fn = partial(collate_teacher_batch, pad_id=alphabet.pad_id)
 
+    speaker_weights_cfg = data_cfg.get("speaker_weights") or {}
+    sample_weights: list[float] | None = None
+    if speaker_weights_cfg:
+        sample_weights = [
+            float(speaker_weights_cfg.get(str(r.get("speaker", "")), 1.0)) for r in train_ds.records
+        ]
+
     train_sampler = BucketBatchSampler(
         train_ds.lengths,
         max_frames_per_batch=max_frames_per_batch,
         shuffle=True,
         seed=seed,
+        weights=sample_weights,
     )
     val_sampler = BucketBatchSampler(
         val_ds.lengths,
@@ -505,6 +621,13 @@ def train_teacher(
         seed=seed,
     )
 
+    # Count per-speaker samples in a representative epoch (seed + 0) for logging
+    epoch_counts_by_speaker: dict[str, int] = {}
+    for batch_indices in train_sampler._batches:
+        for idx in batch_indices:
+            spk = str(train_ds.records[idx].get("speaker", ""))
+            epoch_counts_by_speaker[spk] = epoch_counts_by_speaker.get(spk, 0) + 1
+
     train_loader = DataLoader(
         train_ds,
         batch_sampler=train_sampler,
@@ -512,6 +635,7 @@ def train_teacher(
         pin_memory=(device.type == "cuda"),
         collate_fn=collate_fn,
         persistent_workers=(num_workers > 0),
+        generator=torch.Generator().manual_seed(seed),
     )
     val_loader = DataLoader(
         val_ds,
@@ -552,11 +676,14 @@ def train_teacher(
     weight_decay = float(train_cfg.get("weight_decay", 0.01))
     warmup_steps = int(train_cfg.get("warmup_steps", 2000))
     max_steps = int(train_cfg.get("max_steps", 300000))
+    lr_schedule = str(train_cfg.get("lr_schedule", "cosine"))
+    default_decay = int(round(0.1 * max_steps)) if lr_schedule == "wsd" else 0
+    decay_steps = int(train_cfg.get("decay_steps", default_decay))
+    min_lr_ratio = float(train_cfg.get("min_lr_ratio", 0.0))
     grad_clip = float(train_cfg.get("grad_clip", 1.0))
     ema_decay = float(train_cfg.get("ema_decay", 0.9999))
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, betas=betas, weight_decay=weight_decay)
-    scheduler = make_warmup_cosine_scheduler(optimizer, warmup_steps, max_steps)
 
     run_dir.mkdir(parents=True, exist_ok=True)
     ckpt_mgr = CheckpointManager(
@@ -566,16 +693,31 @@ def train_teacher(
 
     start_step = 0
     best_val_loss: float | None = None
+    resume_extra: dict[str, Any] = {}
     if resume:
-        start_step, best_val_loss = load_teacher_checkpoint(
+        loaded = load_teacher_checkpoint(
             ckpt_mgr,
             model=model,
             ema_model=ema_model,
             optimizer=optimizer,
-            scheduler=scheduler,
+            scheduler=None,
             map_location=device,
+            return_extra=True,
         )
+        start_step, best_val_loss, resume_extra = loaded  # type: ignore[misc]
         print(f"Resumed teacher from step {start_step} (best_val={best_val_loss})", flush=True)
+
+    # Always compute LR schedule from current config (allows decay branch on --resume)
+    scheduler, decay_start = build_teacher_scheduler(
+        optimizer=optimizer,
+        lr_schedule=lr_schedule,
+        warmup_steps=warmup_steps,
+        max_steps=max_steps,
+        decay_steps=decay_steps,
+        min_lr_ratio=min_lr_ratio,
+        start_step=start_step,
+        base_lr=lr,
+    )
 
     dur_weight = float(loss_cfg.get("dur_weight", 1.0))
     aux_weight = float(loss_cfg.get("aux_weight", 0.1))
@@ -595,9 +737,23 @@ def train_teacher(
     dit_params = total_params - text_params - dur_params
     print(
         f"Teacher: total={total_params:,} (text={text_params:,}, dit={dit_params:,}, "
-        f"dur={dur_params:,}) | dataset={len(train_ds):,}, max_frames={max_frames_per_batch}, "
-        f"t_sampling={model_cfg.t_sampling}, aux_off={aux_off_step}, "
-        f"bf16={use_bf16}, device={device}",
+        f"dur={dur_params:,}) | vocab={model_cfg.vocab_size}, speakers={speakers} "
+        f"(p_drop={model_cfg.p_speaker_drop}) | dataset={len(train_ds):,}, "
+        f"max_frames={max_frames_per_batch}, t_sampling={model_cfg.t_sampling}, "
+        f"aux_off={aux_off_step}, bf16={use_bf16}, device={device}",
+        flush=True,
+    )
+    print(
+        f"Schedule: lr_schedule={lr_schedule}, lr={lr:.2e}, warmup={warmup_steps}, "
+        f"max_steps={max_steps}, decay_steps={decay_steps}, decay_start={decay_start}",
+        flush=True,
+    )
+    meta_train_written = meta.get("splits", {}).get("train", {}).get("written")
+    print(
+        f"Data filter: meta_train={meta_train_written}, excluded={train_ds.excluded_count} "
+        f"by_speaker={dict(sorted(train_ds.excluded_by_speaker.items()))}, "
+        f"kept_by_speaker={dict(sorted(train_ds.counts_by_speaker.items()))}, "
+        f"epoch_by_speaker={dict(sorted(epoch_counts_by_speaker.items()))}",
         flush=True,
     )
 
@@ -607,10 +763,18 @@ def train_teacher(
     total_steps_done = 0
     run_start = time.perf_counter()
 
+    sampler_epoch = int(resume_extra.get("sampler_epoch", 0))
+    batch_in_epoch = int(resume_extra.get("batch_in_epoch", 0))
+
     with ExperimentLogger(run_dir) as logger:
         if start_step == 0:
             logger.log_config(config)
 
+        train_sampler.set_epoch(sampler_epoch)
+        if batch_in_epoch >= len(train_sampler):
+            sampler_epoch += 1
+            batch_in_epoch = 0
+        train_sampler.set_epoch(sampler_epoch, skip_batches=batch_in_epoch)
         data_iter = iter(train_loader)
         window_start = time.perf_counter()
         window_steps = 0
@@ -619,8 +783,12 @@ def train_teacher(
             try:
                 batch = next(data_iter)
             except StopIteration:
+                sampler_epoch += 1
+                batch_in_epoch = 0
+                train_sampler.set_epoch(sampler_epoch)
                 data_iter = iter(train_loader)
                 batch = next(data_iter)
+            batch_in_epoch += 1
 
             batch_dev = {
                 "text_ids": batch["text_ids"].to(device, non_blocking=True),
@@ -628,6 +796,7 @@ def train_teacher(
                 "durations": batch["durations"].to(device, non_blocking=True),
                 "latents": batch["latents"].to(device, non_blocking=True),
                 "latent_lens": batch["latent_lens"].to(device, non_blocking=True),
+                "speaker_ids": batch["speaker_ids"].to(device, non_blocking=True),
             }
             metrics = train_step_teacher(
                 model=model,
@@ -719,6 +888,9 @@ def train_teacher(
                         latent_stats_path=str(latent_stats_path_str)
                         if latent_stats_path_str
                         else None,
+                        speakers=speakers,
+                        sampler_epoch=sampler_epoch,
+                        batch_in_epoch=batch_in_epoch,
                     )
             elif ckpt_interval > 0 and (step % ckpt_interval == 0 or step == max_steps):
                 save_teacher_checkpoint(
@@ -731,6 +903,9 @@ def train_teacher(
                     best_metric=best_val_loss,
                     is_best=False,
                     latent_stats_path=str(latent_stats_path_str) if latent_stats_path_str else None,
+                    speakers=speakers,
+                    sampler_epoch=sampler_epoch,
+                    batch_in_epoch=batch_in_epoch,
                 )
 
     total_elapsed = max(1e-6, time.perf_counter() - run_start)
@@ -748,6 +923,15 @@ def train_teacher(
             "dit": dit_params,
             "duration_predictor": dur_params,
         },
+        "speakers": speakers,
+        "vocab_size": model_cfg.vocab_size,
+        "lr_schedule": lr_schedule,
+        "decay_steps": decay_steps,
+        "decay_start": decay_start,
+        "excluded_count": train_ds.excluded_count,
+        "excluded_by_speaker": dict(sorted(train_ds.excluded_by_speaker.items())),
+        "kept_by_speaker": dict(sorted(train_ds.counts_by_speaker.items())),
+        "epoch_by_speaker": dict(sorted(epoch_counts_by_speaker.items())),
         "avg_steps_per_sec": total_steps_done / total_elapsed,
         "peak_vram_mb": peak_vram_mb,
         "first_metrics": first_metrics or {},
