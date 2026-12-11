@@ -335,22 +335,18 @@ def sample_span_mask(
     With probability `p_full_mask`, masks 100% of valid positions (zero context).
     Returns bool tensor of shape (B, max_len) where True = masked.
     """
-    bsz = lengths.shape[0]
     device = lengths.device
-    mask = torch.zeros((bsz, max_len), device=device, dtype=torch.bool)
-    for b in range(bsz):
-        valid_len = int(lengths[b].item())
-        if valid_len <= 0:
-            continue
-        if torch.rand((), device=device).item() < p_full_mask:
-            mask[b, :valid_len] = True
-            continue
-        ratio = min_ratio + (max_ratio - min_ratio) * torch.rand((), device=device).item()
-        span_len = max(1, min(valid_len, int(round(ratio * valid_len))))
-        max_start = valid_len - span_len
-        start = int(torch.randint(0, max_start + 1, (1,), device=device).item())
-        mask[b, start : start + span_len] = True
-    return mask
+    lens = lengths.long().clamp(min=0)
+    bsz = lens.shape[0]
+    ratio = min_ratio + (max_ratio - min_ratio) * torch.rand(bsz, device=device)
+    span = torch.round(ratio * lens.float()).long()
+    span = torch.minimum(span.clamp(min=1), lens)
+    full = torch.rand(bsz, device=device) < p_full_mask
+    span = torch.where(full, lens, span)
+    start = torch.floor(torch.rand(bsz, device=device) * (lens - span + 1).float()).long()
+    start = torch.minimum(start, lens - span)
+    pos = torch.arange(max_len, device=device).unsqueeze(0)
+    return (pos >= start.unsqueeze(1)) & (pos < (start + span).unsqueeze(1))
 
 
 def expand_by_durations_4x(
@@ -565,12 +561,18 @@ class TeacherModel(nn.Module):
 
         # 4. Auxiliary mid-layer alignment loss (cross-entropy over all non-padding frames)
         if use_aux and aux_logits is not None:
-            valid_sub = valid_lat.unsqueeze(-1).expand(-1, -1, self.cfg.frames_per_latent)
+            # Items with dropped text have nothing to predict characters from
+            aux_valid = valid_lat & ~drop_all.unsqueeze(1)
+            valid_sub = aux_valid.unsqueeze(-1).expand(-1, -1, self.cfg.frames_per_latent)
             flat_logits = aux_logits.float()[valid_sub]
             flat_targets = char_targets[valid_sub]
-            loss_aux = F.cross_entropy(flat_logits, flat_targets)
-            with torch.no_grad():
-                aux_acc = (flat_logits.argmax(dim=-1) == flat_targets).float().mean()
+            if flat_targets.numel() > 0:
+                loss_aux = F.cross_entropy(flat_logits, flat_targets)
+                with torch.no_grad():
+                    aux_acc = (flat_logits.argmax(dim=-1) == flat_targets).float().mean()
+            else:
+                loss_aux = aux_logits.float().sum() * 0.0
+                aux_acc = torch.zeros((), device=device, dtype=torch.float32)
         else:
             loss_aux = torch.zeros((), device=device, dtype=torch.float32)
             aux_acc = torch.zeros((), device=device, dtype=torch.float32)

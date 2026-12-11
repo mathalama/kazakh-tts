@@ -37,6 +37,7 @@ from ktts.training.checkpoint import CheckpointManager
 from ktts.training.train_aligner import train_step_aligner
 from ktts.training.train_autoencoder import make_warmup_cosine_scheduler
 from ktts.training.train_teacher import (
+    ema_decay_for_step,
     load_teacher_checkpoint,
     load_teacher_from_checkpoint,
     save_teacher_checkpoint,
@@ -392,3 +393,32 @@ def test_extract_teacher_data_synthetic(tmp_path: Path) -> None:
     sampler = BucketBatchSampler(ds.lengths, max_frames_per_batch=100, shuffle=False)
     batch = collate_teacher_batch([ds[i] for i in next(iter(sampler))])
     assert batch["latents"].shape == (1, 6, 8)
+
+
+def test_span_mask_full_and_zero_length() -> None:
+    lengths = torch.tensor([10, 0, 7])
+    mask = sample_span_mask(lengths, max_len=12, p_full_mask=1.0)
+    assert mask[0].sum() == 10 and mask[0, :10].all()
+    assert not mask[1].any()
+    assert mask[2].sum() == 7 and not mask[2, 7:].any()
+
+
+def test_ema_decay_warmup() -> None:
+    assert ema_decay_for_step(0, 0.9999) == 0.1
+    assert ema_decay_for_step(1000, 0.9999) < 0.995
+    assert ema_decay_for_step(10_000_000, 0.9999) == 0.9999
+
+
+def test_aux_loss_finite_when_all_text_dropped() -> None:
+    torch.manual_seed(0)
+    cfg = TeacherConfig(**{**asdict(_tiny_teacher_cfg()), "p_uncond_all": 1.0})
+    model = TeacherModel(cfg)
+    text_lens = torch.tensor([6, 4])
+    text_ids = torch.randint(2, cfg.vocab_size, (2, 6))
+    durations = torch.tensor([[4, 4, 4, 4, 4, 4], [4, 4, 4, 4, 0, 0]])
+    latents = torch.randn(2, 6, cfg.latent_dim)
+    latent_lens = torch.tensor([6, 4])
+    out = model.compute_loss(text_ids, text_lens, durations, latents, latent_lens)
+    assert torch.isfinite(out["loss_total"])
+    assert out["loss_aux"].item() == 0.0
+    out["loss_total"].backward()

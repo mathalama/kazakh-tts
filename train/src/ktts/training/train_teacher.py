@@ -76,6 +76,11 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+def ema_decay_for_step(step: int, decay: float) -> float:
+    """EMA decay with warmup, so early weights are not dominated by the random init."""
+    return min(decay, (1.0 + step) / (10.0 + step))
+
+
 @torch.no_grad()
 def update_ema(ema_model: torch.nn.Module, model: torch.nn.Module, decay: float) -> None:
     for p_ema, p in zip(ema_model.parameters(), model.parameters(), strict=True):
@@ -192,7 +197,7 @@ def train_step_teacher(
     optimizer.step()
 
     if ema_model is not None:
-        update_ema(ema_model, model, ema_decay)
+        update_ema(ema_model, model, ema_decay_for_step(step, ema_decay))
 
     return {
         "loss_total": float(loss.item()),
@@ -219,6 +224,7 @@ def synthesize_from_ids(
     cfg_scale: float = 2.0,
     seed: int | None = None,
     device: torch.device | str = "cpu",
+    sep_id: int | None = None,
 ) -> tuple[torch.Tensor, float, float]:
     """Synthesize waveform from token IDs with optional prompt context.
 
@@ -232,6 +238,9 @@ def synthesize_from_ids(
 
     t_lat0 = time.perf_counter()
     if prompt_ids is not None and prompt_durations is not None and prompt_latents is not None:
+        # Separate prompt and target words, as in running text
+        if sep_id is not None and prompt_ids and prompt_ids[-1] != sep_id:
+            target_ids = [sep_id, *target_ids]
         full_ids = prompt_ids + target_ids
         ids_t = torch.tensor(full_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(full_ids)], dtype=torch.long, device=dev)
@@ -331,6 +340,7 @@ def run_teacher_validation(
     without_prompt_items: list[dict[str, Any]] | None = None,
     sample_steps: int = 32,
     cfg_scale: float = 2.0,
+    sep_id: int | None = None,
 ) -> dict[str, float]:
     """Validate EMA teacher on val_loader and synthesize fixed audio samples."""
     ema_model.eval()
@@ -342,21 +352,27 @@ def run_teacher_validation(
         "aux_acc": [],
     }
 
-    for idx, batch in enumerate(val_loader):
-        if idx >= max_val_batches:
-            break
-        out = ema_model.compute_loss(
-            text_ids=batch["text_ids"].to(device, non_blocking=True),
-            text_lens=batch["text_lens"].to(device, non_blocking=True),
-            durations=batch["durations"].to(device, non_blocking=True),
-            latents=batch["latents"].to(device, non_blocking=True),
-            latent_lens=batch["latent_lens"].to(device, non_blocking=True),
-            dur_weight=dur_weight,
-            aux_weight=aux_weight,
-            use_aux=use_aux,
-        )
-        for k in totals:
-            totals[k].append(float(out[k].item()))
+    # Fixed masks, t and noise, so val loss is comparable between validations
+    fork_devices: list[int] = []
+    if device.type == "cuda":
+        fork_devices = [device.index if device.index is not None else torch.cuda.current_device()]
+    with torch.random.fork_rng(devices=fork_devices):
+        torch.manual_seed(1234)
+        for idx, batch in enumerate(val_loader):
+            if idx >= max_val_batches:
+                break
+            out = ema_model.compute_loss(
+                text_ids=batch["text_ids"].to(device, non_blocking=True),
+                text_lens=batch["text_lens"].to(device, non_blocking=True),
+                durations=batch["durations"].to(device, non_blocking=True),
+                latents=batch["latents"].to(device, non_blocking=True),
+                latent_lens=batch["latent_lens"].to(device, non_blocking=True),
+                dur_weight=dur_weight,
+                aux_weight=aux_weight,
+                use_aux=use_aux,
+            )
+            for k in totals:
+                totals[k].append(float(out[k].item()))
 
     metrics = {k: float(np.mean(v)) if v else 0.0 for k, v in totals.items()}
     logger.log_scalars(metrics, step=step, prefix="val")
@@ -381,6 +397,7 @@ def run_teacher_validation(
                     cfg_scale=cfg_scale,
                     seed=100 + i,
                     device=device,
+                    sep_id=sep_id,
                 )
                 logger.log_audio(f"val_synth/prompted_{item['utt_id']}", wav, sr, step=step)
 
@@ -665,6 +682,7 @@ def train_teacher(
                     without_prompt_items=without_prompt_items,
                     sample_steps=val_sample_steps,
                     cfg_scale=val_cfg_scale,
+                    sep_id=alphabet.char_to_id.get(" "),
                 )
                 val_loss = val_metrics["loss_total"]
                 is_best = best_val_loss is None or val_loss < best_val_loss
