@@ -20,7 +20,7 @@ data:
   val_image_samples: 4
 
 loss:
-  prior_end_step: 8000
+  prior_weight: 1.0
   bin_start_step: 6000
   bin_weight: 1.0
 

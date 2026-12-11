@@ -64,14 +64,6 @@ def _seed_everything(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
-def prior_weight_for_step(step: int, prior_end_step: int) -> float:
-    if prior_end_step <= 0:
-        return 0.0
-    if step >= prior_end_step:
-        return 0.0
-    return max(0.0, 1.0 - float(step) / float(prior_end_step))
-
-
 def train_step_aligner(
     model: AlignmentModel,
     mel_extractor: AlignerMelExtractor,
@@ -79,7 +71,7 @@ def train_step_aligner(
     batch: dict[str, Any],
     step: int,
     *,
-    prior_end_step: int = 8000,
+    prior_weight: float = 1.0,
     bin_start_step: int = 6000,
     bin_weight: float = 1.0,
     grad_clip: float = 1.0,
@@ -93,7 +85,7 @@ def train_step_aligner(
     device_type = wav.device.type
     amp_enabled = bool(use_bf16 and device_type == "cuda")
 
-    p_weight = prior_weight_for_step(step, prior_end_step)
+    p_weight = prior_weight
     b_weight = bin_weight if step >= bin_start_step else 0.0
 
     mel = mel_extractor(wav)
@@ -171,6 +163,7 @@ def run_aligner_validation(
     logger: ExperimentLogger,
     step: int,
     max_val_batches: int = 32,
+    prior_weight: float = 1.0,
 ) -> dict[str, float]:
     """Compute validation CTC + binarization loss and log soft/hard attention images."""
     was_training = model.training
@@ -191,7 +184,7 @@ def run_aligner_validation(
             mel=mel,
             text_lens=text_lens,
             mel_lens=mel_lens,
-            prior_weight=0.0,
+            prior_weight=prior_weight,
             bin_weight=1.0,
         )
         ctc_vals.append(float(out["loss_ctc"].item()))
@@ -203,7 +196,7 @@ def run_aligner_validation(
         text_lens = torch.tensor([len(item["text_ids"])], device=device, dtype=torch.long)
         mel_lens = torch.tensor([item["mel_len"]], device=device, dtype=torch.long)
         mel = mel_extractor(wav)
-        out = model.forward(text_ids, mel, text_lens, mel_lens, prior_weight=0.0)
+        out = model.forward(text_ids, mel, text_lens, mel_lens, prior_weight=prior_weight)
         log_attn = out["log_attn"]  # (1, T, L)
         soft_img = torch.exp(log_attn[0]).transpose(0, 1)  # (L, T)
         hard_img = monotonic_alignment_search(log_attn, text_lens, mel_lens)[0].transpose(0, 1)
@@ -363,7 +356,9 @@ def train_aligner(
         best_val_loss = state.best_metric
         print(f"Resumed aligner from step {start_step} (best_val={best_val_loss})", flush=True)
 
-    prior_end_step = int(loss_cfg.get("prior_end_step", 8000))
+    # Prior stays on for the whole run and for duration extraction (as in RAD-TTS):
+    # without it the aligner can collapse onto the edge characters.
+    prior_weight = float(loss_cfg.get("prior_weight", 1.0))
     bin_start_step = int(loss_cfg.get("bin_start_step", 6000))
     bin_weight = float(loss_cfg.get("bin_weight", 1.0))
     log_interval = int(train_cfg.get("log_interval", 50))
@@ -413,7 +408,7 @@ def train_aligner(
                 optimizer=optimizer,
                 batch=batch_dev,
                 step=step,
-                prior_end_step=prior_end_step,
+                prior_weight=prior_weight,
                 bin_start_step=bin_start_step,
                 bin_weight=bin_weight,
                 grad_clip=grad_clip,
@@ -461,6 +456,7 @@ def train_aligner(
                     device=device,
                     logger=logger,
                     step=step,
+                    prior_weight=prior_weight,
                 )
                 val_loss = val_metrics["loss_total"]
                 is_best = best_val_loss is None or val_loss < best_val_loss

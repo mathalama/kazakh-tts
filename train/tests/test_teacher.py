@@ -120,11 +120,11 @@ def test_aligner_ctc_loss_and_two_steps() -> None:
         "mel_lens": torch.tensor([28, 32], dtype=torch.long),
     }
 
-    m0 = train_step_aligner(model, mel_ext, opt, batch, step=0, prior_end_step=10, bin_start_step=1)
+    m0 = train_step_aligner(model, mel_ext, opt, batch, step=0, prior_weight=1.0, bin_start_step=1)
     assert math.isfinite(m0["loss_ctc"]) and m0["loss_ctc"] > 0.0
     assert m0["loss_bin"] == 0.0
 
-    m1 = train_step_aligner(model, mel_ext, opt, batch, step=1, prior_end_step=10, bin_start_step=1)
+    m1 = train_step_aligner(model, mel_ext, opt, batch, step=1, prior_weight=1.0, bin_start_step=1)
     assert all(math.isfinite(v) for v in m1.values())
     assert m1["loss_bin"] > 0.0
 
@@ -422,3 +422,27 @@ def test_aux_loss_finite_when_all_text_dropped() -> None:
     assert torch.isfinite(out["loss_total"])
     assert out["loss_aux"].item() == 0.0
     out["loss_total"].backward()
+
+
+def _best_path_score_bruteforce(scores: torch.Tensor, t_len: int, l_len: int) -> float:
+    import itertools
+
+    best = -float("inf")
+    # Durations >= 1 summing to t_len <=> choose l_len - 1 cut points among t_len - 1
+    for cuts in itertools.combinations(range(1, t_len), l_len - 1):
+        bounds = [0, *cuts, t_len]
+        total = sum(
+            float(scores[t, k]) for k in range(l_len) for t in range(bounds[k], bounds[k + 1])
+        )
+        best = max(best, total)
+    return best
+
+
+def test_mas_matches_bruteforce_optimum() -> None:
+    torch.manual_seed(3)
+    for t_len, l_len in [(7, 3), (9, 4), (6, 6), (8, 1)]:
+        scores = torch.randn(1, 10, 6)
+        hard = monotonic_alignment_search(scores, torch.tensor([l_len]), torch.tensor([t_len]))[0]
+        got = float((hard[:t_len, :l_len] * scores[0, :t_len, :l_len]).sum())
+        assert hard[t_len:].sum() == 0 and hard[:, l_len:].sum() == 0
+        assert abs(got - _best_path_score_bruteforce(scores[0], t_len, l_len)) < 1e-4
