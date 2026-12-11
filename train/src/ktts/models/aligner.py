@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,6 +25,10 @@ class AlignerConfig:
     dim: int = 256
     temperature: float = 0.0005
     beta_binomial_scaling: float = 1.0
+
+
+# Log-probability of the CTC blank before renormalization (RAD-TTS uses -1).
+BLANK_LOGPROB = -1.0
 
 
 class AlignerMelExtractor(nn.Module):
@@ -104,14 +109,12 @@ def monotonic_alignment_search(
     text_lens: torch.Tensor,
     mel_lens: torch.Tensor,
 ) -> torch.Tensor:
-    """Vectorized pure-PyTorch MAS returning binary hard alignment (B, T_max, L_max).
+    """MAS returning binary hard alignment (B, T_max, L_max), on the same device as log_attn.
 
     Each character gets at least 1 frame and durations sum strictly to mel_len.
+    Runs on CPU in numpy: the frame loop is sequential, and per-frame GPU kernel
+    launches make it several times slower.
     """
-    bsz, max_t, max_l = log_attn.shape
-    device = log_attn.device
-    neg_inf = -1e9
-
     if torch.any(mel_lens < text_lens):
         raise ValueError(
             "MAS requires mel_len >= text_len for every item in batch "
@@ -119,47 +122,43 @@ def monotonic_alignment_search(
             f"max text_len={int(text_lens.max().item())})"
         )
 
-    scores = log_attn.float()
-    # dp[b, t, k]: best cumulative score ending at (t, k)
-    dp = torch.full((bsz, max_t, max_l), neg_inf, device=device, dtype=torch.float32)
-    # came_from_prev[b, t, k]: True if transition was (t-1, k-1) -> (t, k)
-    came_from_prev = torch.zeros((bsz, max_t, max_l), device=device, dtype=torch.bool)
+    scores = log_attn.detach().float().cpu().numpy()
+    t_lens = text_lens.detach().cpu().numpy().astype(np.int64)
+    m_lens = mel_lens.detach().cpu().numpy().astype(np.int64)
+    bsz, max_t, max_l = scores.shape
+    neg_inf = np.float32(-1e9)
 
-    dp[:, 0, 0] = scores[:, 0, 0]
-    k_arange = torch.arange(max_l, device=device)
+    # dp holds the best cumulative score ending at (t, k) for the current frame t
+    dp = np.full((bsz, max_l), neg_inf, dtype=np.float32)
+    dp[:, 0] = scores[:, 0, 0]
+    # came_from_prev[b, t, k]: True if transition was (t-1, k-1) -> (t, k)
+    came_from_prev = np.zeros((bsz, max_t, max_l), dtype=bool)
+    k_range = np.arange(max_l)[None, :]
+    valid_k = k_range < t_lens[:, None]
+    shifted = np.empty_like(dp)
 
     for t in range(1, max_t):
-        prev_row = dp[:, t - 1, :]  # (B, L)
-        shifted = torch.empty_like(prev_row)
         shifted[:, 0] = neg_inf
-        shifted[:, 1:] = prev_row[:, :-1]
-
-        take_prev_char = shifted > prev_row
-        best_prev = torch.where(take_prev_char, shifted, prev_row)
-        cur = scores[:, t, :] + best_prev
-
-        # Enforce feasibility: k <= t and remaining frames >= remaining chars
-        # (so path cannot get stuck unable to reach L_b - 1 by T_b - 1)
-        valid_k = k_arange.unsqueeze(0) < text_lens.unsqueeze(1)
-        min_k = (text_lens - (mel_lens - t)).clamp(min=0).unsqueeze(1)
-        feasible = valid_k & (k_arange.unsqueeze(0) <= t) & (k_arange.unsqueeze(0) >= min_k)
-
-        dp[:, t, :] = torch.where(feasible, cur, torch.full_like(cur, neg_inf))
+        shifted[:, 1:] = dp[:, :-1]
+        take_prev_char = shifted > dp
+        cur = scores[:, t, :] + np.where(take_prev_char, shifted, dp)
+        # Feasibility: k <= t and remaining frames >= remaining chars
+        min_k = np.clip(t_lens - (m_lens - t), 0, None)[:, None]
+        feasible = valid_k & (k_range <= t) & (k_range >= min_k)
+        dp = np.where(feasible, cur, neg_inf).astype(np.float32)
         came_from_prev[:, t, :] = take_prev_char
 
-    hard = torch.zeros((bsz, max_t, max_l), device=device, dtype=torch.float32)
-    cur_k = (text_lens - 1).clamp(min=0).clone()
-    batch_idx = torch.arange(bsz, device=device)
-
+    hard = np.zeros((bsz, max_t, max_l), dtype=np.float32)
+    cur_k = np.clip(t_lens - 1, 0, max_l - 1)
+    batch_idx = np.arange(bsz)
     for t in range(max_t - 1, -1, -1):
-        active = t < mel_lens
-        safe_k = cur_k.clamp(min=0, max=max_l - 1)
-        hard[batch_idx[active], t, safe_k[active]] = 1.0
+        active = t < m_lens
+        hard[batch_idx[active], t, cur_k[active]] = 1.0
         if t > 0:
-            step_back = active & came_from_prev[batch_idx, t, safe_k]
-            cur_k = torch.where(step_back, cur_k - 1, cur_k)
+            step_back = active & came_from_prev[batch_idx, t, cur_k]
+            cur_k = np.where(step_back, cur_k - 1, cur_k)
 
-    return hard
+    return torch.from_numpy(hard).to(log_attn.device)
 
 
 class AlignmentModel(nn.Module):
@@ -265,9 +264,14 @@ class AlignmentModel(nn.Module):
 
         with torch.amp.autocast(device_type=mel.device.type, enabled=False):
             bsz, max_t, max_l = log_attn.shape
-            # Prepend blank column at index 0 with large negative log-prob
-            blank_col = torch.full((bsz, max_t, 1), -1000.0, device=mel.device, dtype=torch.float32)
-            ctc_log_probs = torch.cat([blank_col, log_attn.float()], dim=-1).transpose(0, 1)
+            # Blank column at index 0, renormalized together with the characters (as in
+            # RAD-TTS). Blank frames absorb transitions and noise; with a near-zero blank
+            # probability every frame must go to a character and spaces turn into sinks.
+            blank_col = torch.full(
+                (bsz, max_t, 1), BLANK_LOGPROB, device=mel.device, dtype=torch.float32
+            )
+            ctc_log_probs = F.log_softmax(torch.cat([blank_col, log_attn.float()], dim=-1), dim=-1)
+            ctc_log_probs = ctc_log_probs.transpose(0, 1)
 
             # Distinct target labels 1..L_b for each item in the batch
             targets = torch.arange(1, max_l + 1, device=mel.device, dtype=torch.long).unsqueeze(0)
@@ -315,8 +319,11 @@ class AlignmentModel(nn.Module):
         mel: torch.Tensor,
         text_lens: torch.Tensor | None = None,
         mel_lens: torch.Tensor | None = None,
+        prior_weight: float = 1.0,
     ) -> torch.Tensor:
         """Compute hard character durations in 100 Hz mel frames via MAS.
+
+        The beta-binomial prior is on by default, as in training.
 
         Supports unbatched (text_ids: (L,), mel: (n_mels, T)) or batched inputs.
         Sum of durations strictly equals the mel frame count.
@@ -334,7 +341,7 @@ class AlignmentModel(nn.Module):
                 (mel.shape[0],), mel.shape[-1], device=mel.device, dtype=torch.long
             )
 
-        out = self.forward(text_ids, mel, text_lens, mel_lens, prior_weight=0.0)
+        out = self.forward(text_ids, mel, text_lens, mel_lens, prior_weight=prior_weight)
         hard = monotonic_alignment_search(out["log_attn"], text_lens, mel_lens)
         durs = hard.sum(dim=1).long()
         return durs.squeeze(0) if unbatched else durs
