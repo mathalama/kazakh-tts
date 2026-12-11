@@ -222,6 +222,10 @@ def synthesize_from_ids(
     prompt_latents: torch.Tensor | None = None,
     n_steps: int = 32,
     cfg_scale: float = 2.0,
+    sway_coef: float = 0.0,
+    noise_temp: float = 1.0,
+    cfg_t_min: float = 0.0,
+    cfg_t_max: float = 1.0,
     seed: int | None = None,
     device: torch.device | str = "cpu",
     sep_id: int | None = None,
@@ -261,6 +265,10 @@ def synthesize_from_ids(
             prompt_latent_lens=p_lat_len,
             n_steps=n_steps,
             cfg_scale=cfg_scale,
+            sway_coef=sway_coef,
+            noise_temp=noise_temp,
+            cfg_t_min=cfg_t_min,
+            cfg_t_max=cfg_t_max,
             generator=gen,
         )
         # Slice only the newly generated target portion
@@ -275,6 +283,10 @@ def synthesize_from_ids(
             pred_durs,
             n_steps=n_steps,
             cfg_scale=cfg_scale,
+            sway_coef=sway_coef,
+            noise_temp=noise_temp,
+            cfg_t_min=cfg_t_min,
+            cfg_t_max=cfg_t_max,
             generator=gen,
         )
     if dev.type == "cuda":
