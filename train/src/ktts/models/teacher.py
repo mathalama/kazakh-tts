@@ -409,6 +409,18 @@ def expand_by_durations_4x(
     return folded, char_targets_4x, latent_lens
 
 
+def make_time_grid(n_steps: int, sway_coef: float = 0.0) -> list[float]:
+    """Build flow-matching time grid on [0, 1] with F5-TTS sway sampling."""
+    n = max(1, n_steps)
+    if sway_coef == 0.0:
+        dt = 1.0 / float(n)
+        return [*(float(i) * dt for i in range(n)), 1.0]
+    return [
+        (u := float(i) / float(n)) + sway_coef * (math.cos(0.5 * math.pi * u) - 1.0 + u)
+        for i in range(n + 1)
+    ]
+
+
 class TeacherModel(nn.Module):
     """Full teacher: TextEncoder + 4x folding + Voicebox DiT + Aux head + DurationPredictor."""
 
@@ -616,6 +628,10 @@ class TeacherModel(nn.Module):
         prompt_latent_lens: torch.Tensor | None = None,
         n_steps: int = 32,
         cfg_scale: float = 2.0,
+        sway_coef: float = 0.0,
+        noise_temp: float = 1.0,
+        cfg_t_min: float = 0.0,
+        cfg_t_max: float = 1.0,
         generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Generate normalized latents (B, T_z, C) via Euler ODE with batched CFG."""
@@ -650,22 +666,38 @@ class TeacherModel(nn.Module):
             dtype=text_cond.dtype,
             generator=generator,
         )
+        if noise_temp != 1.0:
+            x = x * noise_temp
         x = x * valid_lat.unsqueeze(-1).to(x.dtype)
 
-        zeros_ctx = torch.zeros_like(context)
-        zeros_txt = torch.zeros_like(text_cond)
-        valid_2b = torch.cat([valid_lat, valid_lat], dim=0)
-        ctx_2b = torch.cat([context, zeros_ctx], dim=0)
-        txt_2b = torch.cat([text_cond, zeros_txt], dim=0)
+        n = max(1, n_steps)
+        if sway_coef == 0.0:
+            dt_fixed = 1.0 / float(n)
+            t_vals = [float(i) * dt_fixed for i in range(n)]
+            dts = [dt_fixed] * n
+        else:
+            t_grid = make_time_grid(n, sway_coef)
+            t_vals = t_grid[:-1]
+            dts = [t_grid[i + 1] - t_grid[i] for i in range(n)]
 
-        dt = 1.0 / float(max(1, n_steps))
-        for i in range(n_steps):
-            t_val = float(i) * dt
-            t_2b = torch.full((2 * bsz,), t_val, device=device, dtype=torch.float32)
-            x_2b = torch.cat([x, x], dim=0)
-            v_2b, _ = self.forward_dit(x_2b, ctx_2b, txt_2b, t_2b, valid_2b, return_aux=False)
-            v_cond, v_uncond = v_2b.chunk(2, dim=0)
-            v = v_cond + cfg_scale * (v_cond - v_uncond)
+        use_cfg_any = cfg_t_min < cfg_t_max
+        if use_cfg_any:
+            zeros_ctx = torch.zeros_like(context)
+            zeros_txt = torch.zeros_like(text_cond)
+            valid_2b = torch.cat([valid_lat, valid_lat], dim=0)
+            ctx_2b = torch.cat([context, zeros_ctx], dim=0)
+            txt_2b = torch.cat([text_cond, zeros_txt], dim=0)
+
+        for t_val, dt in zip(t_vals, dts, strict=True):
+            if use_cfg_any and cfg_t_min <= t_val <= cfg_t_max:
+                t_2b = torch.full((2 * bsz,), t_val, device=device, dtype=torch.float32)
+                x_2b = torch.cat([x, x], dim=0)
+                v_2b, _ = self.forward_dit(x_2b, ctx_2b, txt_2b, t_2b, valid_2b, return_aux=False)
+                v_cond, v_uncond = v_2b.chunk(2, dim=0)
+                v = v_cond + cfg_scale * (v_cond - v_uncond)
+            else:
+                t_1b = torch.full((bsz,), t_val, device=device, dtype=torch.float32)
+                v, _ = self.forward_dit(x, context, text_cond, t_1b, valid_lat, return_aux=False)
             x = (x + dt * v) * valid_lat.unsqueeze(-1).to(x.dtype)
 
         return x, latent_lens

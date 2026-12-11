@@ -84,6 +84,10 @@ def main() -> int:
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument("--n-steps", type=int, default=32, help="Euler ODE steps.")
     parser.add_argument("--cfg-scale", type=float, default=2.0, help="Classifier-free guidance.")
+    parser.add_argument("--sway", type=float, default=0.0, help="F5-TTS sway sampling coef.")
+    parser.add_argument("--noise-temp", type=float, default=1.0, help="Initial noise temperature.")
+    parser.add_argument("--cfg-t-min", type=float, default=0.0, help="Min t for CFG.")
+    parser.add_argument("--cfg-t-max", type=float, default=1.0, help="Max t for CFG.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
@@ -151,6 +155,10 @@ def main() -> int:
         prompt_latents=prompt_lats,
         n_steps=args.n_steps,
         cfg_scale=args.cfg_scale,
+        sway_coef=args.sway,
+        noise_temp=args.noise_temp,
+        cfg_t_min=args.cfg_t_min,
+        cfg_t_max=args.cfg_t_max,
         seed=args.seed,
         device=dev,
         sep_id=alphabet.char_to_id.get(" "),

@@ -31,6 +31,7 @@ from ktts.models.teacher import (
     TeacherConfig,
     TeacherModel,
     expand_by_durations_4x,
+    make_time_grid,
     sample_span_mask,
 )
 from ktts.training.checkpoint import CheckpointManager
@@ -446,3 +447,125 @@ def test_mas_matches_bruteforce_optimum() -> None:
         got = float((hard[:t_len, :l_len] * scores[0, :t_len, :l_len]).sum())
         assert hard[t_len:].sum() == 0 and hard[:, l_len:].sum() == 0
         assert abs(got - _best_path_score_bruteforce(scores[0], t_len, l_len)) < 1e-4
+
+
+def test_make_time_grid_uniform_and_sway() -> None:
+    uniform = make_time_grid(8, sway_coef=0.0)
+    expected = [i / 8.0 for i in range(9)]
+    assert len(uniform) == 9
+    assert uniform == expected
+
+    swayed = make_time_grid(8, sway_coef=-1.0)
+    assert len(swayed) == 9
+    assert abs(swayed[0] - 0.0) < 1e-12
+    assert abs(swayed[-1] - 1.0) < 1e-12
+    # Negative sway concentrates points near t=0 (smaller initial step than final step)
+    assert (swayed[1] - swayed[0]) < (swayed[-1] - swayed[-2])
+    assert all(swayed[i] < swayed[i + 1] for i in range(8))
+
+
+def test_teacher_sample_defaults_bit_exact_and_cfg_interval() -> None:
+    torch.manual_seed(7)
+    cfg = _tiny_teacher_cfg()
+    model = TeacherModel(cfg).eval()
+    # Un-zero out_proj and final_ada so velocity depends on x and t
+    with torch.no_grad():
+        torch.nn.init.normal_(model.out_proj.weight, std=0.1)
+        torch.nn.init.normal_(model.final_ada[1].weight, std=0.1)
+    text_ids = torch.tensor([[3, 4, 5, 6, 7]], dtype=torch.long)
+    text_lens = torch.tensor([5], dtype=torch.long)
+    durations = torch.tensor([[4, 4, 4, 4, 4]], dtype=torch.long)
+
+    # 1. Default sample() is bit-for-bit identical to explicit defaults and reference Euler loop
+    g1 = torch.Generator().manual_seed(123)
+    z_default, lens_default = model.sample(text_ids, text_lens, durations, n_steps=4, generator=g1)
+
+    g2 = torch.Generator().manual_seed(123)
+    z_explicit, _ = model.sample(
+        text_ids,
+        text_lens,
+        durations,
+        n_steps=4,
+        cfg_scale=2.0,
+        sway_coef=0.0,
+        noise_temp=1.0,
+        cfg_t_min=0.0,
+        cfg_t_max=1.0,
+        generator=g2,
+    )
+    assert torch.equal(z_default, z_explicit)
+    assert lens_default.tolist() == [5]
+
+    # Compare bit-for-bit against the original reference Euler loop
+    with torch.inference_mode():
+        text_enc = model.text_encoder(text_ids, text_lens)
+        folded, _, _ = expand_by_durations_4x(
+            text_enc, text_ids, durations, text_lens, frames_per_latent=cfg.frames_per_latent
+        )
+        text_cond = model.fold_proj(folded)
+        max_t = text_cond.shape[1]
+        valid_lat = torch.ones((1, max_t), dtype=torch.bool)
+        context = torch.zeros((1, max_t, cfg.latent_dim), dtype=text_cond.dtype)
+        g_ref = torch.Generator().manual_seed(123)
+        x_ref = torch.randn((1, max_t, cfg.latent_dim), dtype=text_cond.dtype, generator=g_ref)
+        valid_2b = torch.cat([valid_lat, valid_lat], dim=0)
+        ctx_2b = torch.cat([context, torch.zeros_like(context)], dim=0)
+        txt_2b = torch.cat([text_cond, torch.zeros_like(text_cond)], dim=0)
+        dt = 1.0 / 4.0
+        for i in range(4):
+            t_2b = torch.full((2,), float(i) * dt, dtype=torch.float32)
+            v_2b, _ = model.forward_dit(
+                torch.cat([x_ref, x_ref], dim=0), ctx_2b, txt_2b, t_2b, valid_2b, return_aux=False
+            )
+            v_c, v_u = v_2b.chunk(2, dim=0)
+            x_ref = x_ref + dt * (v_c + 2.0 * (v_c - v_u))
+    assert torch.equal(z_default, x_ref)
+
+    # 2. noise_temp and sway change output
+    g_temp = torch.Generator().manual_seed(123)
+    z_temp, _ = model.sample(
+        text_ids, text_lens, durations, n_steps=4, noise_temp=0.8, generator=g_temp
+    )
+    assert not torch.equal(z_default, z_temp)
+
+    g_sway = torch.Generator().manual_seed(123)
+    z_sway, _ = model.sample(
+        text_ids, text_lens, durations, n_steps=4, sway_coef=-1.0, generator=g_sway
+    )
+    assert not torch.equal(z_default, z_sway)
+
+    # 3. cfg_t_min=cfg_t_max=0 runs single-batch forward pass (no CFG pass) on every step
+    seen_batches: list[int] = []
+    orig_forward_dit = model.forward_dit
+
+    def _spy_forward_dit(x_t, context, text_cond, t, valid_mask, *, return_aux=False):
+        seen_batches.append(int(x_t.shape[0]))
+        return orig_forward_dit(x_t, context, text_cond, t, valid_mask, return_aux=return_aux)
+
+    model.forward_dit = _spy_forward_dit  # type: ignore[method-assign]
+    try:
+        model.sample(
+            text_ids,
+            text_lens,
+            durations,
+            n_steps=4,
+            cfg_t_min=0.0,
+            cfg_t_max=0.0,
+            generator=torch.Generator().manual_seed(123),
+        )
+        assert seen_batches == [1, 1, 1, 1]
+
+        seen_batches.clear()
+        # With n_steps=4, t_vals = [0.0, 0.25, 0.5, 0.75] -> only 0.25 and 0.5 inside [0.2, 0.6]
+        model.sample(
+            text_ids,
+            text_lens,
+            durations,
+            n_steps=4,
+            cfg_t_min=0.2,
+            cfg_t_max=0.6,
+            generator=torch.Generator().manual_seed(123),
+        )
+        assert seen_batches == [1, 2, 2, 1]
+    finally:
+        model.forward_dit = orig_forward_dit  # type: ignore[method-assign]
