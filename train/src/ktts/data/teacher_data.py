@@ -117,15 +117,16 @@ class BucketBatchSampler(Sampler[list[int]]):
         return batches
 
     def set_epoch(self, epoch: int, skip_batches: int = 0) -> None:
-        self._epoch = epoch
+        self._epoch = int(epoch)
         self._skip_batches = max(0, int(skip_batches))
+        self._batches = self._build_batches(self.seed + self._epoch)
 
     def __iter__(self) -> Iterator[list[int]]:
-        self._batches = self._build_batches(self.seed + self._epoch)
-        self._epoch += 1
-        skip = self._skip_batches
-        self._skip_batches = 0
-        return iter(self._batches[skip:] if skip > 0 else self._batches)
+        batches = self._batches[self._skip_batches :] if self._skip_batches > 0 else self._batches
+        for batch in batches:
+            if self._skip_batches > 0:
+                self._skip_batches = 0
+            yield batch
 
     def __len__(self) -> int:
         return len(self._batches)

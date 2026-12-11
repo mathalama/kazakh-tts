@@ -753,7 +753,9 @@ def test_exclude_list_and_speaker_weights_ratios(tmp_path: Path) -> None:
     )
 
     # Check epoch 0 proportions and that epoch 1 draws a different F2 subset
+    sampler.set_epoch(0)
     ep0_indices = [idx for batch in sampler for idx in batch]
+    sampler.set_epoch(1)
     ep1_indices = [idx for batch in sampler for idx in batch]
 
     def _spk_counts(idxs: list[int]) -> dict[str, int]:
@@ -910,3 +912,101 @@ def test_resume_exact_loss_and_lr_match(tmp_path: Path) -> None:
     assert res_part2["last_metrics"]["loss_fm"] == pytest.approx(
         res_cont["last_metrics"]["loss_fm"], abs=1e-6
     )
+
+
+def test_bucket_sampler_resume_with_persistent_workers(tmp_path: Path) -> None:
+    from functools import partial
+
+    from torch.utils.data import DataLoader
+
+    alphabet = Alphabet.default()
+    (tmp_path / "lat").mkdir()
+    (tmp_path / "dur").mkdir()
+    np.save(tmp_path / "lat" / "x.npy", np.zeros((8, 5), dtype=np.float16))
+    np.save(tmp_path / "dur" / "x.npy", np.full((5,), 4, dtype=np.int16))
+
+    records = [
+        {
+            "utt_id": f"u_{i:03d}",
+            "speaker": "F1" if i % 2 == 0 else "F2",
+            "text": "сәлем",
+            "latent_path": "lat/x.npy",
+            "duration_path": "dur/x.npy",
+            "num_latent_frames": 5,
+        }
+        for i in range(40)
+    ]
+    mf = tmp_path / "train.jsonl"
+    mf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+    ds = TeacherDataset(mf, alphabet, teacher_dir=tmp_path)
+    weights = [2.0 if r["speaker"] == "F1" else 0.5 for r in ds.records]
+    collate_fn = partial(collate_teacher_batch, pad_id=alphabet.pad_id)
+
+    # Continuous run across epoch boundary
+    s_cont = BucketBatchSampler(
+        ds.lengths, max_frames_per_batch=15, shuffle=True, seed=42, weights=weights
+    )
+    loader_cont = DataLoader(
+        ds,
+        batch_sampler=s_cont,
+        num_workers=2,
+        persistent_workers=True,
+        collate_fn=collate_fn,
+        generator=torch.Generator().manual_seed(42),
+    )
+    epoch = 0
+    s_cont.set_epoch(epoch)
+    it = iter(loader_cont)
+    cont_utts: list[list[str]] = []
+    n_step = 20
+    saved_epoch = 0
+    saved_in_epoch = 0
+    in_epoch = 0
+    for step in range(1, n_step + 6):
+        try:
+            b = next(it)
+        except StopIteration:
+            epoch += 1
+            in_epoch = 0
+            s_cont.set_epoch(epoch)
+            it = iter(loader_cont)
+            b = next(it)
+        in_epoch += 1
+        if step == n_step:
+            saved_epoch = epoch
+            saved_in_epoch = in_epoch
+        if step > n_step:
+            cont_utts.append(list(b["utt_id"]))
+
+    # Resumed loader from step N with num_workers=2 and persistent_workers=True
+    s_res = BucketBatchSampler(
+        ds.lengths, max_frames_per_batch=15, shuffle=True, seed=42, weights=weights
+    )
+    loader_res = DataLoader(
+        ds,
+        batch_sampler=s_res,
+        num_workers=2,
+        persistent_workers=True,
+        collate_fn=collate_fn,
+        generator=torch.Generator().manual_seed(42),
+    )
+    res_epoch = saved_epoch
+    res_in_epoch = saved_in_epoch
+    s_res.set_epoch(res_epoch)
+    if res_in_epoch >= len(s_res):
+        res_epoch += 1
+        res_in_epoch = 0
+    s_res.set_epoch(res_epoch, skip_batches=res_in_epoch)
+    it_res = iter(loader_res)
+    res_utts: list[list[str]] = []
+    for _ in range(5):
+        try:
+            b = next(it_res)
+        except StopIteration:
+            res_epoch += 1
+            s_res.set_epoch(res_epoch)
+            it_res = iter(loader_res)
+            b = next(it_res)
+        res_utts.append(list(b["utt_id"]))
+
+    assert res_utts == cont_utts
