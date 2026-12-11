@@ -8,6 +8,7 @@ import numpy as np
 import soundfile as sf
 
 from ktts.eval.audio_metrics import compute_audio_metrics, evaluate_directories, evaluate_wav_pair
+from ktts.eval.audit import audit_waveform, make_blind_ab, score_blind_ab, summarize_audit_rows
 from ktts.eval.cer import compute_cer, normalize_for_cer
 from ktts.eval.samples import collect_samples, pairs_from_directories
 
@@ -85,3 +86,72 @@ def test_collect_samples(tmp_path: Path) -> None:
     assert not (out_dir / "003_u3_ref.wav").exists()
     assert (out_dir / "index.json").exists()
     assert (out_dir / "index.md").exists()
+
+
+def test_audit_waveform_metrics() -> None:
+    sr = 24000
+    lead = np.zeros(int(sr * 0.2), dtype=np.float32)
+    trail = np.zeros(int(sr * 0.3), dtype=np.float32)
+    t = np.arange(int(sr * 1.0), dtype=np.float32) / sr
+    tone = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    wav = np.concatenate([lead, tone, trail])
+
+    res = audit_waveform(wav, sr)
+    assert -6.5 < res.peak_dbfs < -5.5
+    assert res.clip_frac == 0.0
+    assert res.snr_db > 40.0
+    assert 150.0 <= res.lead_silence_ms <= 230.0
+    assert 250.0 <= res.trail_silence_ms <= 330.0
+
+    clipped = np.full(sr // 2, 1.0, dtype=np.float32)
+    res_clip = audit_waveform(clipped, sr)
+    assert res_clip.clip_frac == 1.0
+    assert abs(res_clip.peak_dbfs) < 1e-4
+
+    summary = summarize_audit_rows(
+        [
+            {"utt_id": "u1", "speaker": "F1", "snr_db": 30.0, "trail_silence_ms": 50.0},
+            {"utt_id": "u2", "speaker": "F1", "snr_db": 40.0, "trail_silence_ms": 0.0},
+        ],
+        ["snr_db", "trail_silence_ms"],
+    )
+    assert summary["all"]["count"] == 2
+    assert summary["by_speaker"]["F1"]["snr_db"]["mean"] == 35.0
+    assert summary["by_speaker"]["F1"]["zero_trail_silence_count"] == 1
+
+
+def test_blind_ab_make_and_score_known_p(tmp_path: Path) -> None:
+    sr = 24000
+    a_dir = tmp_path / "sys_a"
+    b_dir = tmp_path / "sys_b"
+    ref_dir = tmp_path / "ref"
+    ab_dir = tmp_path / "ab"
+    for d in (a_dir, b_dir, ref_dir):
+        d.mkdir()
+
+    wav = _make_speech_like(sr=sr, dur=0.2)
+    for i in range(10):
+        name = f"u{i:02d}.wav"
+        sf.write(str(a_dir / name), wav * 0.9, sr)
+        sf.write(str(b_dir / name), wav * 0.8, sr)
+        sf.write(str(ref_dir / name), wav, sr)
+
+    key = make_blind_ab(a_dir, b_dir, ab_dir, ref_dir=ref_dir, seed=7)
+    assert len(key["trials"]) == 10
+    assert (ab_dir / ".key.json").exists()
+    assert (ab_dir / "answers.txt").exists()
+    assert (ab_dir / "trial_01" / "ref.wav").exists()
+
+    # Fill answers so A wins 9 out of 10 -> two-sided binomial p = 2 * (1 + 10) / 1024 = 0.021484375
+    lines = ["# answers"]
+    for idx, t in enumerate(key["trials"]):
+        target = "A" if idx < 9 else "B"
+        pick = "1" if t["1"] == target else "2"
+        lines.append(f"{t['trial']}\t{pick}")
+    (ab_dir / "answers.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    scored = score_blind_ab(ab_dir)
+    assert scored["answered"] == 10
+    assert scored["wins_a"] == 9
+    assert scored["wins_b"] == 1
+    assert abs(scored["p_value"] - (22.0 / 1024.0)) < 1e-12
