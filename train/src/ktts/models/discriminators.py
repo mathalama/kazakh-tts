@@ -1,4 +1,4 @@
-"""Multi-Period (MPD) and Multi-Resolution (MRD) discriminators for audio GAN training."""
+"""Multi-Period (MPD), Multi-Resolution (MRD), and Complex STFT discriminators."""
 
 from __future__ import annotations
 
@@ -185,8 +185,127 @@ class MultiResolutionDiscriminator(nn.Module):
         return real_scores, fake_scores, real_fmaps, fake_fmaps
 
 
+class ComplexSTFTDiscriminator(nn.Module):
+    """Single-scale complex STFT 2D discriminator operating on (real, imag) channels."""
+
+    def __init__(
+        self,
+        n_fft: int,
+        hop_length: int,
+        win_length: int,
+        channels: int = 32,
+        dilations: Sequence[int] = (1, 2, 4),
+    ) -> None:
+        super().__init__()
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.register_buffer("window", torch.hann_window(win_length), persistent=False)
+
+        convs: list[nn.Module] = [
+            weight_norm(nn.Conv2d(2, channels, kernel_size=(3, 9), padding=(1, 4)))
+        ]
+        for dilation in dilations:
+            convs.append(
+                weight_norm(
+                    nn.Conv2d(
+                        channels,
+                        channels,
+                        kernel_size=(3, 9),
+                        stride=(1, 2),
+                        dilation=(dilation, 1),
+                        padding=(dilation, 4),
+                    )
+                )
+            )
+        convs.append(weight_norm(nn.Conv2d(channels, channels, kernel_size=(3, 3), padding=(1, 1))))
+        self.convs = nn.ModuleList(convs)
+        self.post_conv = weight_norm(nn.Conv2d(channels, 1, kernel_size=(3, 3), padding=(1, 1)))
+
+    def _complex_spectrogram(self, wav: torch.Tensor) -> torch.Tensor:
+        if wav.ndim == 3:
+            wav = wav.squeeze(1)
+        with torch.amp.autocast(device_type=wav.device.type, enabled=False):
+            spec = torch.stft(
+                wav.float(),
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window.to(dtype=torch.float32, device=wav.device),
+                center=True,
+                normalized=True,
+                return_complex=True,
+            )
+            # (B, F, T) -> (B, 2, T, F)
+            ri = torch.stack([spec.real, spec.imag], dim=1).transpose(2, 3).contiguous()
+        return ri
+
+    def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        x = self._complex_spectrogram(wav)
+        fmaps: list[torch.Tensor] = []
+        for conv in self.convs:
+            x = F.leaky_relu(conv(x), negative_slope=0.1)
+            fmaps.append(x)
+        x = self.post_conv(x)
+        fmaps.append(x)
+        return torch.flatten(x, 1, -1), fmaps
+
+
+class MultiScaleComplexSTFTDiscriminator(nn.Module):
+    """Ensemble of complex STFT discriminators across multiple window sizes."""
+
+    DEFAULT_RESOLUTIONS: tuple[tuple[int, int, int], ...] = (
+        (2048, 512, 2048),
+        (1024, 256, 1024),
+        (512, 128, 512),
+    )
+
+    def __init__(
+        self,
+        resolutions: Sequence[tuple[int, int, int]] = DEFAULT_RESOLUTIONS,
+        channels: int = 32,
+        dilations: Sequence[int] = (1, 2, 4),
+    ) -> None:
+        super().__init__()
+        self.discriminators = nn.ModuleList(
+            [
+                ComplexSTFTDiscriminator(
+                    n_fft,
+                    hop,
+                    win,
+                    channels=channels,
+                    dilations=dilations,
+                )
+                for n_fft, hop, win in resolutions
+            ]
+        )
+
+    def forward(
+        self,
+        real: torch.Tensor,
+        fake: torch.Tensor,
+    ) -> tuple[
+        list[torch.Tensor],
+        list[torch.Tensor],
+        list[list[torch.Tensor]],
+        list[list[torch.Tensor]],
+    ]:
+        real_scores: list[torch.Tensor] = []
+        fake_scores: list[torch.Tensor] = []
+        real_fmaps: list[list[torch.Tensor]] = []
+        fake_fmaps: list[list[torch.Tensor]] = []
+        for disc in self.discriminators:
+            rs, rf = disc(real)
+            fs, ff = disc(fake)
+            real_scores.append(rs)
+            fake_scores.append(fs)
+            real_fmaps.append(rf)
+            fake_fmaps.append(ff)
+        return real_scores, fake_scores, real_fmaps, fake_fmaps
+
+
 class MultiDiscriminator(nn.Module):
-    """Combined MPD + MRD module."""
+    """Combined MPD + MRD (+ optional Complex STFT) module."""
 
     def __init__(
         self,
@@ -195,7 +314,20 @@ class MultiDiscriminator(nn.Module):
             MultiResolutionDiscriminator.DEFAULT_RESOLUTIONS
         ),
         mrd_channels: int = 32,
+        use_complex_stft: bool = False,
+        complex_stft_resolutions: Sequence[tuple[int, int, int]] = (
+            MultiScaleComplexSTFTDiscriminator.DEFAULT_RESOLUTIONS
+        ),
+        complex_stft_channels: int = 32,
     ) -> None:
         super().__init__()
         self.mpd = MultiPeriodDiscriminator(periods=periods)
         self.mrd = MultiResolutionDiscriminator(resolutions=resolutions, channels=mrd_channels)
+        self.complex_stft: MultiScaleComplexSTFTDiscriminator | None = (
+            MultiScaleComplexSTFTDiscriminator(
+                resolutions=complex_stft_resolutions,
+                channels=complex_stft_channels,
+            )
+            if use_complex_stft
+            else None
+        )
