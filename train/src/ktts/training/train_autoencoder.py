@@ -50,6 +50,8 @@ def build_autoencoder_config(model_cfg: dict[str, Any]) -> AutoencoderConfig:
         decoder_dim=int(model_cfg.get("decoder_dim", 512)),
         decoder_intermediate_dim=int(model_cfg.get("decoder_intermediate_dim", 1536)),
         decoder_num_layers=int(model_cfg.get("decoder_num_layers", 8)),
+        decoder_istft_impl=str(model_cfg.get("decoder_istft_impl", "torch")),
+        decoder_mag_clamp=float(model_cfg.get("decoder_mag_clamp", 100.0)),
     )
 
 
@@ -185,6 +187,7 @@ def train_step_autoencoder(
     gan_weight: float = 1.0,
     fm_weight: float = 1.0,
     mrd_weight: float = 0.1,
+    complex_stft_weight: float | None = None,
     kl_weight: float = 1e-3,
     grad_clip_gen: float = 1000.0,
     grad_clip_disc: float = 10.0,
@@ -195,6 +198,8 @@ def train_step_autoencoder(
     device_type = wav.device.type
     amp_enabled = bool(use_bf16 and device_type == "cuda")
     use_disc = step >= disc_start_step
+    use_cstft = discriminator.complex_stft is not None
+    cstft_w = mrd_weight if complex_stft_weight is None else float(complex_stft_weight)
 
     if freeze_encoder:
         autoencoder.encoder.requires_grad_(False)
@@ -214,6 +219,7 @@ def train_step_autoencoder(
     # 1. Discriminator update
     loss_d_mpd_val = 0.0
     loss_d_mrd_val = 0.0
+    loss_d_cstft_val = 0.0
     loss_d_total_val = 0.0
     grad_norm_d = 0.0
     if use_disc:
@@ -225,6 +231,11 @@ def train_step_autoencoder(
             loss_d_mpd = hinge_discriminator_loss(mpd_r, mpd_g)
             loss_d_mrd = hinge_discriminator_loss(mrd_r, mrd_g)
             loss_d = loss_d_mpd + mrd_weight * loss_d_mrd
+            if use_cstft and discriminator.complex_stft is not None:
+                cstft_r, cstft_g, _, _ = discriminator.complex_stft(wav_d, recon_d_det)
+                loss_d_cstft = hinge_discriminator_loss(cstft_r, cstft_g)
+                loss_d = loss_d + cstft_w * loss_d_cstft
+                loss_d_cstft_val = float(loss_d_cstft.item())
         loss_d.backward()
         grad_norm_d = float(
             torch.nn.utils.clip_grad_norm_(discriminator.parameters(), grad_clip_disc).item()
@@ -241,8 +252,10 @@ def train_step_autoencoder(
 
     loss_gan_mpd_val = 0.0
     loss_gan_mrd_val = 0.0
+    loss_gan_cstft_val = 0.0
     loss_fm_mpd_val = 0.0
     loss_fm_mrd_val = 0.0
+    loss_fm_cstft_val = 0.0
 
     if use_disc:
         for p in discriminator.parameters():
@@ -254,14 +267,24 @@ def train_step_autoencoder(
             loss_gan_mrd = hinge_generator_loss(mrd_g)
             loss_fm_mpd = feature_matching_loss(mpd_rf, mpd_gf)
             loss_fm_mrd = feature_matching_loss(mrd_rf, mrd_gf)
+            loss_gan_total = loss_gan_mpd + mrd_weight * loss_gan_mrd
+            loss_fm_total = loss_fm_mpd + mrd_weight * loss_fm_mrd
+            if use_cstft and discriminator.complex_stft is not None:
+                _, cstft_g, cstft_rf, cstft_gf = discriminator.complex_stft(wav_d, recon_d)
+                loss_gan_cstft = hinge_generator_loss(cstft_g)
+                loss_fm_cstft = feature_matching_loss(cstft_rf, cstft_gf)
+                loss_gan_total = loss_gan_total + cstft_w * loss_gan_cstft
+                loss_fm_total = loss_fm_total + cstft_w * loss_fm_cstft
+                loss_gan_cstft_val = float(loss_gan_cstft.item())
+                loss_fm_cstft_val = float(loss_fm_cstft.item())
         for p in discriminator.parameters():
             p.requires_grad_(True)
 
         loss_g = (
             mel_weight * mel_loss
             + kl_weight * kl_loss
-            + gan_weight * (loss_gan_mpd + mrd_weight * loss_gan_mrd)
-            + fm_weight * (loss_fm_mpd + mrd_weight * loss_fm_mrd)
+            + gan_weight * loss_gan_total
+            + fm_weight * loss_fm_total
         )
         loss_gan_mpd_val = float(loss_gan_mpd.item())
         loss_gan_mrd_val = float(loss_gan_mrd.item())
@@ -282,11 +305,14 @@ def train_step_autoencoder(
         "loss_kl": float(kl_loss.item()),
         "loss_gan_mpd": loss_gan_mpd_val,
         "loss_gan_mrd": loss_gan_mrd_val,
+        "loss_gan_cstft": loss_gan_cstft_val,
         "loss_fm_mpd": loss_fm_mpd_val,
         "loss_fm_mrd": loss_fm_mrd_val,
+        "loss_fm_cstft": loss_fm_cstft_val,
         "loss_d_total": loss_d_total_val,
         "loss_d_mpd": loss_d_mpd_val,
         "loss_d_mrd": loss_d_mrd_val,
+        "loss_d_cstft": loss_d_cstft_val,
         "grad_norm_g": grad_norm_g,
         "grad_norm_d": grad_norm_d,
     }
@@ -473,16 +499,112 @@ def load_encoder_from_checkpoint(
     return encoder, meta
 
 
+def init_ae_from_checkpoint(
+    checkpoint_path: Path,
+    autoencoder: AudioAutoencoder,
+    discriminator: MultiDiscriminator,
+    opt_g: torch.optim.Optimizer,
+    opt_d: torch.optim.Optimizer,
+    sched_g: Any | None = None,
+    sched_d: Any | None = None,
+    map_location: str | torch.device = "cpu",
+    extra_out: dict[str, Any] | None = None,
+) -> int:
+    """Initialize generator, MPD/MRD, optimizer states, and step from an existing checkpoint.
+
+    If `discriminator.complex_stft` is enabled and absent from the checkpoint, its weights and
+    optimizer state start fresh while MPD/MRD and generator states are preserved.
+    """
+    payload = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
+    autoencoder.load_state_dict(payload["model"])
+    if "optimizer" in payload:
+        opt_g.load_state_dict(payload["optimizer"])
+    if sched_g is not None and "scheduler" in payload:
+        sched_g.load_state_dict(payload["scheduler"])
+
+    extra = dict(payload.get("extra", {}))
+    disc_sd = extra.get("discriminator", {})
+    if disc_sd:
+        mpd_sd = {k.removeprefix("mpd."): v for k, v in disc_sd.items() if k.startswith("mpd.")}
+        mrd_sd = {k.removeprefix("mrd."): v for k, v in disc_sd.items() if k.startswith("mrd.")}
+        discriminator.mpd.load_state_dict(mpd_sd)
+        discriminator.mrd.load_state_dict(mrd_sd)
+        if discriminator.complex_stft is not None:
+            cstft_sd = {
+                k.removeprefix("complex_stft."): v
+                for k, v in disc_sd.items()
+                if k.startswith("complex_stft.")
+            }
+            if cstft_sd:
+                discriminator.complex_stft.load_state_dict(cstft_sd)
+
+    old_opt_d_sd = extra.get("opt_disc")
+    if old_opt_d_sd:
+        old_groups = old_opt_d_sd.get("param_groups", [])
+        old_ids = [pid for g in old_groups for pid in g["params"]]
+        all_disc_params = list(discriminator.parameters())
+        mpd_mrd_params = list(discriminator.mpd.parameters()) + list(discriminator.mrd.parameters())
+
+        if len(old_ids) == len(all_disc_params):
+            opt_d.load_state_dict(old_opt_d_sd)
+        elif len(old_ids) == len(mpd_mrd_params):
+            old_state = old_opt_d_sd.get("state", {})
+            for param, old_id in zip(mpd_mrd_params, old_ids, strict=True):
+                st = old_state.get(old_id)
+                if st is None:
+                    continue
+                restored: dict[str, Any] = {}
+                for k, v in st.items():
+                    if isinstance(v, torch.Tensor):
+                        if v.ndim == 0:
+                            restored[k] = v.detach().clone()
+                        else:
+                            if v.shape != param.shape:
+                                raise ValueError(
+                                    f"opt_disc state shape mismatch for {k}: "
+                                    f"{v.shape} vs {param.shape}"
+                                )
+                            restored[k] = (
+                                v.detach().to(device=param.device, dtype=param.dtype).clone()
+                            )
+                    else:
+                        restored[k] = v
+                opt_d.state[param] = restored
+            if old_groups:
+                opt_d.param_groups[0]["lr"] = old_groups[0]["lr"]
+        else:
+            raise ValueError(
+                f"Cannot map opt_disc ({len(old_ids)} params) to discriminator "
+                f"(mpd+mrd={len(mpd_mrd_params)}, total={len(all_disc_params)})"
+            )
+
+    if sched_d is not None and "sched_disc" in extra:
+        sched_d.load_state_dict(extra["sched_disc"])
+
+    if extra_out is not None:
+        extra_out.clear()
+        extra_out.update(extra)
+    return int(payload.get("step", 0))
+
+
 def load_autoencoder_from_checkpoint(
     checkpoint_path: Path,
     device: str | torch.device = "cpu",
+    *,
+    istft_impl: str | None = None,
+    mag_clamp: float | None = None,
 ) -> tuple[AudioAutoencoder, int]:
     """Load an AudioAutoencoder for inference/evaluation from a saved checkpoint."""
     payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
     extra = payload.get("extra", {})
     if "model_config" not in extra:
         raise ValueError(f"Checkpoint {checkpoint_path} does not contain extra.model_config")
-    cfg = build_autoencoder_config(extra["model_config"])
+    model_cfg = dict(extra["model_config"])
+    if istft_impl is not None:
+        model_cfg["decoder_istft_impl"] = istft_impl
+    if mag_clamp is not None:
+        model_cfg["decoder_mag_clamp"] = mag_clamp
+    cfg = build_autoencoder_config(model_cfg)
     model = AudioAutoencoder(cfg).to(device)
     model.load_state_dict(payload["model"])
     model.eval()
@@ -494,12 +616,17 @@ def train_autoencoder(
     run_dir: Path,
     data_root: Path | None = None,
     resume: bool = False,
+    init_from: Path | None = None,
     device_str: str | None = None,
 ) -> dict[str, Any]:
     """Full autoencoder training entry point."""
+    if resume and init_from is not None:
+        raise ValueError("Cannot use both resume=True and init_from")
+
     train_cfg = config["training"]
     data_cfg = config["data"]
     loss_cfg = config["loss"]
+    disc_cfg = config.get("discriminators", {})
     model_cfg = build_autoencoder_config(config["model"])
 
     _seed_everything(int(train_cfg.get("seed", 42)))
@@ -549,8 +676,9 @@ def train_autoencoder(
         data_root=data_root,
     )
 
+    use_complex_stft = bool(disc_cfg.get("use_complex_stft", False))
     autoencoder = AudioAutoencoder(model_cfg).to(device)
-    discriminator = MultiDiscriminator().to(device)
+    discriminator = MultiDiscriminator(use_complex_stft=use_complex_stft).to(device)
     mel_loss_fn = MultiResolutionMelLoss(
         sample_rate=model_cfg.sample_rate,
         f_min=model_cfg.f_min,
@@ -579,7 +707,6 @@ def train_autoencoder(
         keep_last=int(train_cfg.get("keep_last_checkpoints", 3)),
     )
 
-    freeze_encoder = bool(train_cfg.get("freeze_encoder", False))
     start_step = 0
     best_val_mel: float | None = None
     loaded_extra: dict[str, Any] = {}
@@ -596,6 +723,25 @@ def train_autoencoder(
             extra_out=loaded_extra,
         )
         print(f"Resumed from step {start_step} (best_val_mel={best_val_mel})", flush=True)
+    elif init_from is not None:
+        start_step = init_ae_from_checkpoint(
+            init_from,
+            autoencoder=autoencoder,
+            discriminator=discriminator,
+            opt_g=opt_g,
+            opt_d=opt_d,
+            sched_g=sched_g,
+            sched_d=sched_d,
+            map_location=device,
+            extra_out=loaded_extra,
+        )
+        print(f"Initialized from {init_from} at step {start_step}", flush=True)
+
+    raw_freeze = train_cfg.get("freeze_encoder", None)
+    if raw_freeze is None and init_from is not None:
+        freeze_encoder = bool(loaded_extra.get("encoder_frozen", False))
+    else:
+        freeze_encoder = bool(raw_freeze)
 
     if freeze_encoder:
         autoencoder.encoder.requires_grad_(False)
@@ -622,6 +768,7 @@ def train_autoencoder(
     gan_weight = float(loss_cfg.get("gan_weight", 1.0))
     fm_weight = float(loss_cfg.get("fm_weight", 1.0))
     mrd_weight = float(loss_cfg.get("mrd_weight", 0.1))
+    complex_stft_weight = float(loss_cfg.get("complex_stft_weight", mrd_weight))
     kl_weight = float(loss_cfg.get("kl_weight", 1e-3))
     grad_clip_gen = float(train_cfg.get("grad_clip_gen", 1000.0))
     grad_clip_disc = float(train_cfg.get("grad_clip_disc", 10.0))
@@ -633,9 +780,16 @@ def train_autoencoder(
     dec_params = sum(p.numel() for p in autoencoder.decoder.parameters())
     mpd_params = sum(p.numel() for p in discriminator.mpd.parameters())
     mrd_params = sum(p.numel() for p in discriminator.mrd.parameters())
+    cstft_params = (
+        sum(p.numel() for p in discriminator.complex_stft.parameters())
+        if discriminator.complex_stft is not None
+        else 0
+    )
+    cstft_str = f", cstft={cstft_params:,}" if discriminator.complex_stft is not None else ""
     print(
         f"Autoencoder ({model_cfg.latent_rate_hz} Hz, frame_size={model_cfg.frame_size}): "
-        f"enc={enc_params:,}, dec={dec_params:,}, mpd={mpd_params:,}, mrd={mrd_params:,} | "
+        f"enc={enc_params:,}, dec={dec_params:,}, mpd={mpd_params:,}, "
+        f"mrd={mrd_params:,}{cstft_str} | "
         f"dataset={len(train_ds):,}, batch={batch_size}, disc_seg={disc_segment_samples}, "
         f"freeze_enc={freeze_encoder} (since={encoder_frozen_since_step}), "
         f"bf16={use_bf16}, device={device}",
@@ -679,6 +833,7 @@ def train_autoencoder(
                 gan_weight=gan_weight,
                 fm_weight=fm_weight,
                 mrd_weight=mrd_weight,
+                complex_stft_weight=complex_stft_weight,
                 kl_weight=kl_weight,
                 grad_clip_gen=grad_clip_gen,
                 grad_clip_disc=grad_clip_disc,

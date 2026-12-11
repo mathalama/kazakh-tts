@@ -1,10 +1,11 @@
 """Neural audio models, discriminators, and loss functions."""
 
-from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig
+from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig, MatmulISTFT
 from ktts.models.discriminators import (
     MultiDiscriminator,
     MultiPeriodDiscriminator,
     MultiResolutionDiscriminator,
+    MultiScaleComplexSTFTDiscriminator,
 )
 from ktts.models.losses import (
     MultiResolutionMelLoss,
@@ -17,9 +18,11 @@ from ktts.models.losses import (
 __all__ = [
     "AudioAutoencoder",
     "AutoencoderConfig",
+    "MatmulISTFT",
     "MultiDiscriminator",
     "MultiPeriodDiscriminator",
     "MultiResolutionDiscriminator",
+    "MultiScaleComplexSTFTDiscriminator",
     "MultiResolutionMelLoss",
     "feature_matching_loss",
     "hinge_discriminator_loss",

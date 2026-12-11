@@ -20,6 +20,12 @@ def main() -> int:
     parser.add_argument(
         "--resume", action="store_true", help="Resume from latest checkpoint in run dir."
     )
+    parser.add_argument(
+        "--init-from",
+        type=Path,
+        default=None,
+        help="Initialize G/MPD/MRD, optimizer states, and step from an existing checkpoint.",
+    )
     parser.add_argument("--device", default=None, help="Device override (e.g. cuda, cpu).")
     parser.add_argument("--max-steps", type=int, default=None, help="Override training.max_steps.")
     parser.add_argument("--batch-size", type=int, default=None, help="Override data.batch_size.")
@@ -73,11 +79,13 @@ def main() -> int:
         config["training"]["freeze_encoder"] = True
 
     run_dir = paths.runs / args.run_name
+    init_from = args.init_from.expanduser().resolve() if args.init_from is not None else None
     summary = train_autoencoder(
         config=config,
         run_dir=run_dir,
         data_root=paths.root,
         resume=args.resume,
+        init_from=init_from,
         device_str=args.device,
     )
     print(json.dumps(summary, indent=2))

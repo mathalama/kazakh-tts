@@ -25,6 +25,10 @@ dev = [
     "pytest>=8.0",
     "ruff>=0.8",
 ]
+export = [
+    "onnx>=1.16",
+    "onnxruntime>=1.19",
+]
 
 [build-system]
 requires = ["hatchling"]

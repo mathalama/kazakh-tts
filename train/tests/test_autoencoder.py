@@ -16,8 +16,10 @@ from ktts.data.prepare import PrepareConfig
 from ktts.models import (
     AudioAutoencoder,
     AutoencoderConfig,
+    MatmulISTFT,
     MultiDiscriminator,
     MultiResolutionMelLoss,
+    MultiScaleComplexSTFTDiscriminator,
     kl_divergence_loss,
 )
 from ktts.training.checkpoint import CheckpointManager
@@ -25,6 +27,7 @@ from ktts.training.train_autoencoder import (
     _select_balanced_records,
     crop_disc_pair,
     export_encoder_checkpoint,
+    init_ae_from_checkpoint,
     load_ae_checkpoint,
     load_autoencoder_from_checkpoint,
     load_encoder_from_checkpoint,
@@ -578,3 +581,356 @@ def test_export_and_load_encoder_matches_full_autoencoder(tmp_path: Path) -> Non
         mean_exp, logvar_exp = encoder(wav)
     assert torch.equal(mean_full, mean_exp)
     assert torch.equal(logvar_full, logvar_exp)
+
+
+def test_matmul_istft_matches_torch_istft_on_random_spectrum() -> None:
+    torch.manual_seed(12)
+    n_fft, hop_length, win_length = 960, 240, 960
+    t_frames = 33
+    real = torch.randn(2, n_fft // 2 + 1, t_frames)
+    imag = torch.randn(2, n_fft // 2 + 1, t_frames)
+    target_len = (t_frames - 1) * hop_length
+
+    spec = torch.complex(real, imag)
+    window = torch.hann_window(win_length)
+    ref = torch.istft(
+        spec,
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_length,
+        window=window,
+        center=True,
+        length=target_len,
+    )
+    est = MatmulISTFT(n_fft, hop_length, win_length)(real, imag, length=target_len)
+    assert est.shape == ref.shape
+    max_diff = float((est - ref).abs().max().item())
+    assert max_diff < 1e-4
+
+
+@pytest.mark.parametrize("latent_rate_hz", [12.5, 25.0])
+def test_decoder_matmul_istft_matches_torch_and_same_state_dict(
+    latent_rate_hz: float,
+    tmp_path: Path,
+) -> None:
+    torch.manual_seed(34)
+    cfg_torch = AutoencoderConfig(
+        latent_rate_hz=latent_rate_hz,
+        latent_dim=8,
+        encoder_dim=32,
+        encoder_intermediate_dim=64,
+        encoder_blocks_per_stage=1,
+        decoder_dim=32,
+        decoder_intermediate_dim=64,
+        decoder_num_layers=2,
+        decoder_istft_impl="torch",
+        decoder_mag_clamp=100.0,
+    )
+    cfg_matmul = AutoencoderConfig(
+        latent_rate_hz=latent_rate_hz,
+        latent_dim=8,
+        encoder_dim=32,
+        encoder_intermediate_dim=64,
+        encoder_blocks_per_stage=1,
+        decoder_dim=32,
+        decoder_intermediate_dim=64,
+        decoder_num_layers=2,
+        decoder_istft_impl="matmul",
+        decoder_mag_clamp=100.0,
+    )
+    ae_torch = AudioAutoencoder(cfg_torch).eval()
+    ae_matmul = AudioAutoencoder(cfg_matmul).eval()
+    assert set(ae_torch.state_dict().keys()) == set(ae_matmul.state_dict().keys())
+    ae_matmul.load_state_dict(ae_torch.state_dict())
+
+    z = torch.randn(2, 8, 7)
+    with torch.no_grad():
+        wav_torch = ae_torch.decode(z)
+        wav_matmul = ae_matmul.decode(z)
+    assert wav_torch.shape == wav_matmul.shape
+    assert float((wav_torch - wav_matmul).abs().max().item()) < 1e-4
+
+    # Checkpoint saved with torch impl loads seamlessly with istft_impl="matmul"
+    disc = MultiDiscriminator(periods=(2,), resolutions=((512, 128, 512),), mrd_channels=8)
+    opt_g = torch.optim.AdamW(ae_torch.parameters(), lr=2e-4)
+    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4)
+    sched_g = make_warmup_cosine_scheduler(opt_g, 1, 10)
+    sched_d = make_warmup_cosine_scheduler(opt_d, 1, 10)
+    mgr = CheckpointManager(tmp_path / "ckpts")
+    ckpt_path = save_ae_checkpoint(mgr, ae_torch, disc, opt_g, opt_d, sched_g, sched_d, step=10)
+
+    ae_loaded, step = load_autoencoder_from_checkpoint(ckpt_path, istft_impl="matmul")
+    assert step == 10
+    assert ae_loaded.cfg.decoder_istft_impl == "matmul"
+    with torch.no_grad():
+        wav_loaded = ae_loaded.decode(z)
+    assert float((wav_torch - wav_loaded).abs().max().item()) < 1e-4
+
+
+def test_complex_stft_discriminator_shapes_and_training_step() -> None:
+    torch.manual_seed(56)
+    cstft = MultiScaleComplexSTFTDiscriminator(channels=8)
+    real = torch.randn(2, 16384)
+    fake = torch.randn(2, 16384)
+
+    rs, fs, rf, ff = cstft(real, fake)
+    assert len(rs) == 3
+    assert len(fs) == 3
+    assert len(rf) == 3
+    assert len(ff) == 3
+    for r_score, f_score, r_maps, f_maps in zip(rs, fs, rf, ff, strict=True):
+        assert r_score.shape == f_score.shape
+        assert r_score.ndim == 2 and r_score.shape[0] == 2
+        assert len(r_maps) == len(f_maps) == 6
+        for rm, fm in zip(r_maps, f_maps, strict=True):
+            assert rm.shape == fm.shape
+
+    # use_complex_stft=False keeps backward-compatible state_dict without complex_stft
+    disc_off = MultiDiscriminator(
+        periods=(2, 3), resolutions=((512, 128, 512),), mrd_channels=8, use_complex_stft=False
+    )
+    assert disc_off.complex_stft is None
+    assert not any(k.startswith("complex_stft.") for k in disc_off.state_dict())
+
+    # use_complex_stft=True trains cleanly
+    ae = AudioAutoencoder(_tiny_cfg(25.0))
+    disc_on = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+        use_complex_stft=True,
+        complex_stft_resolutions=((1024, 256, 1024), (512, 128, 512)),
+        complex_stft_channels=8,
+    )
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+    opt_g = torch.optim.AdamW(ae.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d = torch.optim.AdamW(disc_on.parameters(), lr=2e-4, betas=(0.8, 0.9))
+
+    wav = torch.randn(2, 960 * 4)
+    metrics = train_step_autoencoder(
+        ae,
+        disc_on,
+        mel_loss_fn,
+        opt_g,
+        opt_d,
+        wav,
+        step=5,
+        disc_start_step=1,
+        disc_segment_samples=2048,
+        complex_stft_weight=0.1,
+    )
+    assert metrics["loss_d_cstft"] > 0.0
+    assert metrics["loss_gan_cstft"] >= 0.0
+    assert metrics["loss_fm_cstft"] > 0.0
+    assert all(math.isfinite(v) for v in metrics.values())
+
+
+def test_init_from_checkpoint_transfers_weights_step_and_adds_complex_stft(tmp_path: Path) -> None:
+    torch.manual_seed(77)
+    cfg = _tiny_cfg(25.0)
+    ae_src = AudioAutoencoder(cfg)
+    disc_src = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+        use_complex_stft=False,
+    )
+    opt_g_src = torch.optim.AdamW(ae_src.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d_src = torch.optim.AdamW(disc_src.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    sched_g_src = make_warmup_cosine_scheduler(opt_g_src, warmup_steps=2, max_steps=100)
+    sched_d_src = make_warmup_cosine_scheduler(opt_d_src, warmup_steps=2, max_steps=100)
+    mel_loss_fn = MultiResolutionMelLoss(configs=((512, 128, 512, 32),))
+
+    wav = torch.randn(2, 960 * 4)
+    train_step_autoencoder(
+        ae_src, disc_src, mel_loss_fn, opt_g_src, opt_d_src, wav, step=10, disc_start_step=1
+    )
+    sched_g_src.step()
+    sched_d_src.step()
+
+    mgr = CheckpointManager(tmp_path / "src_ckpts")
+    ckpt_path = save_ae_checkpoint(
+        mgr,
+        ae_src,
+        disc_src,
+        opt_g_src,
+        opt_d_src,
+        sched_g_src,
+        sched_d_src,
+        step=50,
+        encoder_frozen=True,
+        encoder_frozen_since_step=30,
+    )
+
+    # New model with higher clamp and complex STFT discriminator enabled
+    cfg_dst = AutoencoderConfig(
+        latent_rate_hz=25.0,
+        latent_dim=8,
+        encoder_dim=32,
+        encoder_intermediate_dim=64,
+        encoder_blocks_per_stage=1,
+        decoder_dim=32,
+        decoder_intermediate_dim=64,
+        decoder_num_layers=2,
+        decoder_mag_clamp=1000.0,
+    )
+    ae_dst = AudioAutoencoder(cfg_dst)
+    disc_dst = MultiDiscriminator(
+        periods=(2, 3),
+        resolutions=((512, 128, 512),),
+        mrd_channels=8,
+        use_complex_stft=True,
+        complex_stft_resolutions=((512, 128, 512),),
+        complex_stft_channels=8,
+    )
+    opt_g_dst = torch.optim.AdamW(ae_dst.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    opt_d_dst = torch.optim.AdamW(disc_dst.parameters(), lr=2e-4, betas=(0.8, 0.9))
+    sched_g_dst = make_warmup_cosine_scheduler(opt_g_dst, warmup_steps=2, max_steps=100)
+    sched_d_dst = make_warmup_cosine_scheduler(opt_d_dst, warmup_steps=2, max_steps=100)
+
+    loaded_extra: dict[str, object] = {}
+    step = init_ae_from_checkpoint(
+        ckpt_path,
+        ae_dst,
+        disc_dst,
+        opt_g_dst,
+        opt_d_dst,
+        sched_g_dst,
+        sched_d_dst,
+        extra_out=loaded_extra,
+    )
+    assert step == 50
+    assert loaded_extra["encoder_frozen"] is True
+    assert loaded_extra["encoder_frozen_since_step"] == 30
+
+    # Bit-for-bit weights for G, MPD, MRD
+    for p1, p2 in zip(ae_src.parameters(), ae_dst.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+    for p1, p2 in zip(disc_src.mpd.parameters(), disc_dst.mpd.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+    for p1, p2 in zip(disc_src.mrd.parameters(), disc_dst.mrd.parameters(), strict=True):
+        assert torch.equal(p1, p2)
+
+    # MPD/MRD have restored optimizer state; complex_stft starts with empty optimizer state
+    for p in list(disc_dst.mpd.parameters()) + list(disc_dst.mrd.parameters()):
+        assert p in opt_d_dst.state
+    assert disc_dst.complex_stft is not None
+    cstft_before = [p.detach().clone() for p in disc_dst.complex_stft.parameters()]
+    for p in disc_dst.complex_stft.parameters():
+        assert p not in opt_d_dst.state
+
+    # Next step runs cleanly and updates complex_stft while keeping frozen encoder unchanged
+    enc_before = [p.detach().clone() for p in ae_dst.encoder.parameters()]
+    m = train_step_autoencoder(
+        ae_dst,
+        disc_dst,
+        mel_loss_fn,
+        opt_g_dst,
+        opt_d_dst,
+        wav,
+        step=step,
+        disc_start_step=1,
+        freeze_encoder=True,
+    )
+    assert m["loss_d_cstft"] > 0.0
+    assert all(math.isfinite(v) for v in m.values())
+    for p_b, p_a in zip(enc_before, ae_dst.encoder.parameters(), strict=True):
+        assert torch.equal(p_b, p_a)
+    assert any(
+        not torch.equal(p_b, p_a)
+        for p_b, p_a in zip(cstft_before, disc_dst.complex_stft.parameters(), strict=True)
+    )
+
+
+def test_train_autoencoder_init_from_continues_step_and_preserves_freeze(tmp_path: Path) -> None:
+    sr = 24000
+    wav_path = tmp_path / "utt.wav"
+    t = np.linspace(0.0, 0.5, int(sr * 0.5), endpoint=False, dtype=np.float32)
+    sf.write(str(wav_path), 0.2 * np.sin(2.0 * np.pi * 440.0 * t), sr)
+
+    mf_path = tmp_path / "train.jsonl"
+    rec = {
+        "utt_id": "u1",
+        "speaker": "F1",
+        "audio_path": str(wav_path),
+        "text": "а",
+        "sample_rate": sr,
+        "num_samples": len(t),
+    }
+    mf_path.write_text("\n".join(json.dumps(rec) for _ in range(4)) + "\n", encoding="utf-8")
+
+    base_cfg: dict[str, object] = {
+        "model": {
+            "sample_rate": sr,
+            "n_fft": 960,
+            "hop_length": 240,
+            "win_length": 960,
+            "n_mels": 100,
+            "latent_rate_hz": 25.0,
+            "latent_dim": 8,
+            "encoder_dim": 16,
+            "encoder_intermediate_dim": 32,
+            "encoder_blocks_per_stage": 1,
+            "decoder_dim": 16,
+            "decoder_intermediate_dim": 32,
+            "decoder_num_layers": 1,
+        },
+        "data": {
+            "train_manifests": [str(mf_path)],
+            "val_manifests": {},
+            "segment_samples": 960 * 4,
+            "batch_size": 2,
+            "num_workers": 0,
+        },
+        "loss": {
+            "disc_start_step": 0,
+            "disc_segment_samples": 2048,
+            "mel_weight": 45.0,
+            "kl_weight": 1e-3,
+        },
+        "training": {
+            "seed": 42,
+            "max_steps": 2,
+            "warmup_steps": 1,
+            "lr": 2e-4,
+            "betas": [0.8, 0.9],
+            "bf16": False,
+            "log_interval": 10,
+            "val_interval": 0,
+            "checkpoint_interval": 2,
+            "keep_last_checkpoints": 2,
+            "freeze_encoder": True,
+        },
+    }
+
+    run1 = tmp_path / "run1"
+    train_autoencoder(base_cfg, run_dir=run1, device_str="cpu")
+    ckpt1 = run1 / "checkpoints" / "step_00000002.pt"
+    assert ckpt1.exists()
+    p1 = torch.load(ckpt1, map_location="cpu", weights_only=False)
+    enc1 = {k: v.clone() for k, v in p1["model"].items() if k.startswith("encoder.")}
+
+    # New run initialized from run1 with complex STFT enabled and higher clamp
+    phase_cfg: dict[str, object] = {
+        "model": {**base_cfg["model"], "decoder_mag_clamp": 1000.0},  # type: ignore[dict-item]
+        "discriminators": {"use_complex_stft": True},
+        "data": base_cfg["data"],
+        "loss": base_cfg["loss"],
+        "training": {
+            **{k: v for k, v in base_cfg["training"].items() if k != "freeze_encoder"},  # type: ignore[union-attr]
+            "max_steps": 4,
+        },
+    }
+    run2 = tmp_path / "run2"
+    summary = train_autoencoder(phase_cfg, run_dir=run2, init_from=ckpt1, device_str="cpu")
+    assert summary["final_step"] == 4
+    assert summary["steps_done"] == 2
+
+    ckpt2 = run2 / "checkpoints" / "step_00000004.pt"
+    p2 = torch.load(ckpt2, map_location="cpu", weights_only=False)
+    assert p2["step"] == 4
+    assert p2["extra"]["encoder_frozen"] is True
+    assert p2["extra"]["encoder_frozen_since_step"] == 0
+    assert any(k.startswith("complex_stft.") for k in p2["extra"]["discriminator"])
+    for k, v in enc1.items():
+        assert torch.equal(v, p2["model"][k])
