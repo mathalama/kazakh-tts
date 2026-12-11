@@ -29,6 +29,16 @@ def text_to_ids(text: str, alphabet: Alphabet) -> list[int]:
     return ids
 
 
+def load_exclude_list(path: Path) -> set[str]:
+    """Load utterance IDs to exclude (one utt_id per line)."""
+    excluded: set[str] = set()
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            excluded.add(line)
+    return excluded
+
+
 def _resolve_path(path_str: str | Path, data_root: Path | None) -> Path:
     p = Path(path_str)
     if p.is_absolute():
@@ -46,20 +56,37 @@ class BucketBatchSampler(Sampler[list[int]]):
         shuffle: bool = True,
         seed: int = 42,
         bucket_noise: float = 0.05,
+        weights: list[float] | None = None,
     ) -> None:
         if max_frames_per_batch <= 0:
             raise ValueError("max_frames_per_batch must be positive")
+        if weights is not None and len(weights) != len(lengths):
+            raise ValueError(f"weights length ({len(weights)}) must match lengths ({len(lengths)})")
         self.lengths = lengths
         self.max_frames_per_batch = int(max_frames_per_batch)
         self.shuffle = shuffle
         self.seed = seed
         self.bucket_noise = bucket_noise
+        self.weights = weights
         self._epoch = 0
+        self._skip_batches = 0
         self._batches: list[list[int]] = self._build_batches(seed)
 
     def _build_batches(self, seed: int) -> list[list[int]]:
         rng = random.Random(seed)
-        indices = list(range(len(self.lengths)))
+        if self.weights is None:
+            indices = list(range(len(self.lengths)))
+        else:
+            indices = []
+            for i, w in enumerate(self.weights):
+                if w <= 0.0:
+                    continue
+                n_full = int(math.floor(w))
+                frac = w - n_full
+                if n_full > 0:
+                    indices.extend([i] * n_full)
+                if frac > 0.0 and rng.random() < frac:
+                    indices.append(i)
         if self.shuffle and self.bucket_noise > 0:
             indices.sort(
                 key=lambda i: (
@@ -89,13 +116,17 @@ class BucketBatchSampler(Sampler[list[int]]):
             rng.shuffle(batches)
         return batches
 
-    def set_epoch(self, epoch: int) -> None:
-        self._epoch = epoch
+    def set_epoch(self, epoch: int, skip_batches: int = 0) -> None:
+        self._epoch = int(epoch)
+        self._skip_batches = max(0, int(skip_batches))
+        self._batches = self._build_batches(self.seed + self._epoch)
 
     def __iter__(self) -> Iterator[list[int]]:
-        self._batches = self._build_batches(self.seed + self._epoch)
-        self._epoch += 1
-        return iter(self._batches)
+        batches = self._batches[self._skip_batches :] if self._skip_batches > 0 else self._batches
+        for batch in batches:
+            if self._skip_batches > 0:
+                self._skip_batches = 0
+            yield batch
 
     def __len__(self) -> int:
         return len(self._batches)
@@ -194,6 +225,8 @@ class TeacherDataset(Dataset[dict[str, Any]]):
         alphabet: Alphabet,
         teacher_dir: Path | None = None,
         max_latent_frames: int | None = None,
+        exclude_ids: set[str] | None = None,
+        speakers: list[str] | None = None,
     ) -> None:
         self.alphabet = alphabet
         self.base_dir = teacher_dir or manifest_path.parent
@@ -201,7 +234,16 @@ class TeacherDataset(Dataset[dict[str, Any]]):
 
         self.records: list[dict[str, Any]] = []
         self.lengths: list[int] = []
+        self.excluded_count: int = 0
+        self.excluded_by_speaker: dict[str, int] = {}
+        self.counts_by_speaker: dict[str, int] = {}
+
         for rec in raw_records:
+            spk = str(rec.get("speaker", ""))
+            if exclude_ids and rec["utt_id"] in exclude_ids:
+                self.excluded_count += 1
+                self.excluded_by_speaker[spk] = self.excluded_by_speaker.get(spk, 0) + 1
+                continue
             n_lat = int(rec["num_latent_frames"])
             if n_lat <= 0:
                 continue
@@ -209,6 +251,15 @@ class TeacherDataset(Dataset[dict[str, Any]]):
                 continue
             self.records.append(rec)
             self.lengths.append(n_lat)
+            self.counts_by_speaker[spk] = self.counts_by_speaker.get(spk, 0) + 1
+
+        if speakers is not None:
+            self.speakers = list(speakers)
+        else:
+            self.speakers = sorted(
+                {str(r.get("speaker", "")) for r in self.records if r.get("speaker")}
+            )
+        self.speaker_to_id: dict[str, int] = {name: i + 1 for i, name in enumerate(self.speakers)}
 
     def __len__(self) -> int:
         return len(self.records)
@@ -222,9 +273,11 @@ class TeacherDataset(Dataset[dict[str, Any]]):
         dur = np.load(dur_path).astype(np.int64)  # (L,)
         text_ids = self.alphabet.encode(rec["text"])
 
+        spk = str(rec.get("speaker", ""))
         return {
             "utt_id": rec["utt_id"],
-            "speaker": rec.get("speaker", ""),
+            "speaker": spk,
+            "speaker_id": self.speaker_to_id.get(spk, 0),
             "text": rec["text"],
             "text_ids": torch.tensor(text_ids, dtype=torch.long),
             "latents": torch.from_numpy(np.ascontiguousarray(lat.T)),  # (T_z, C)
@@ -259,6 +312,9 @@ def collate_teacher_batch(
     return {
         "utt_id": [it["utt_id"] for it in items],
         "speaker": [it["speaker"] for it in items],
+        "speaker_ids": torch.tensor(
+            [int(it.get("speaker_id", 0)) for it in items], dtype=torch.long
+        ),
         "text": [it["text"] for it in items],
         "text_ids": text_ids,
         "text_lens": text_lens,

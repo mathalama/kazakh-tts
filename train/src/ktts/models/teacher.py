@@ -48,6 +48,25 @@ class TeacherConfig:
     t_mean: float = 0.0
     t_std: float = 1.0
 
+    # Speaker conditioning (0 disables speaker embeddings for backward compatibility)
+    num_speakers: int = 0
+    p_speaker_drop: float = 0.2
+
+
+def _prepare_speaker_ids(
+    speaker: int | torch.Tensor | None,
+    bsz: int,
+    device: torch.device,
+) -> torch.Tensor:
+    if speaker is None:
+        return torch.zeros(bsz, dtype=torch.long, device=device)
+    if isinstance(speaker, int):
+        return torch.full((bsz,), speaker, dtype=torch.long, device=device)
+    t = speaker.to(device=device, dtype=torch.long)
+    if t.ndim == 0:
+        return t.expand(bsz).clone()
+    return t
+
 
 def _build_rope_cache(
     seq_len: int,
@@ -257,6 +276,9 @@ class DurationPredictor(nn.Module):
         self.cfg = cfg
         self.emb = nn.Embedding(cfg.vocab_size, cfg.dur_dim, padding_idx=cfg.pad_id)
         self.ctx_proj = nn.Linear(2, cfg.dur_dim)
+        self.speaker_emb: nn.Embedding | None = (
+            nn.Embedding(cfg.num_speakers + 1, cfg.dur_dim) if cfg.num_speakers > 0 else None
+        )
         self.blocks = nn.ModuleList(
             [
                 TransformerBlock(cfg.dur_dim, cfg.dur_heads, cfg.dur_ffn_mult)
@@ -272,6 +294,7 @@ class DurationPredictor(nn.Module):
         text_lens: torch.Tensor,
         context_log_dur: torch.Tensor,
         mask: torch.Tensor,
+        speaker_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict log(1 + duration) per character.
 
@@ -282,6 +305,9 @@ class DurationPredictor(nn.Module):
         valid = torch.arange(max_l, device=text_ids.device).unsqueeze(0) < text_lens.unsqueeze(1)
         ctx_in = torch.stack([context_log_dur, mask.to(context_log_dur.dtype)], dim=-1)
         x = self.emb(text_ids) + self.ctx_proj(ctx_in)
+        if self.speaker_emb is not None:
+            spk = _prepare_speaker_ids(speaker_ids, text_ids.shape[0], text_ids.device)
+            x = x + self.speaker_emb(spk).unsqueeze(1)
         x = x * valid.unsqueeze(-1).to(x.dtype)
         for blk in self.blocks:
             x = blk(x, valid_mask=valid)
@@ -296,6 +322,7 @@ class DurationPredictor(nn.Module):
         text_lens: torch.Tensor,
         prompt_durations: torch.Tensor | None = None,
         prompt_lens: torch.Tensor | None = None,
+        speaker: int | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Predict integer durations >= 1 per char, preserving prompt durations if given."""
         bsz, max_l = text_ids.shape
@@ -310,7 +337,12 @@ class DurationPredictor(nn.Module):
                     ctx_log_dur[b, :pl] = torch.log1p(prompt_durations[b, :pl].float())
                     mask[b, :pl] = False
 
-        pred_log = self.forward(text_ids, text_lens, ctx_log_dur, mask.float())
+        speaker_ids = (
+            _prepare_speaker_ids(speaker, bsz, device) if self.speaker_emb is not None else None
+        )
+        pred_log = self.forward(
+            text_ids, text_lens, ctx_log_dur, mask.float(), speaker_ids=speaker_ids
+        )
         pred_dur = torch.expm1(pred_log.float()).round().clamp(min=1.0).long()
 
         if prompt_durations is not None and prompt_lens is not None:
@@ -439,6 +471,9 @@ class TeacherModel(nn.Module):
             num_layers=self.cfg.conv_pos_layers,
         )
         self.time_emb = SinusoidalTimeEmbedding(dim)
+        self.speaker_emb: nn.Embedding | None = (
+            nn.Embedding(self.cfg.num_speakers + 1, dim) if self.cfg.num_speakers > 0 else None
+        )
         self.blocks = nn.ModuleList(
             [
                 DiTBlock(dim, self.cfg.dit_heads, self.cfg.dit_ffn_mult)
@@ -476,12 +511,16 @@ class TeacherModel(nn.Module):
         t: torch.Tensor,
         valid_mask: torch.Tensor,
         *,
+        speaker_ids: torch.Tensor | None = None,
         return_aux: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run DiT velocity prediction (B, T_z, C) and optional mid-layer aux logits."""
         h = self.in_proj(torch.cat([x_t, context, text_cond], dim=-1))
         h = self.conv_pos(h, valid_mask=valid_mask)
         t_emb = self.time_emb(t)
+        if self.speaker_emb is not None:
+            spk = _prepare_speaker_ids(speaker_ids, x_t.shape[0], x_t.device)
+            t_emb = t_emb + self.speaker_emb(spk)
 
         aux_logits: torch.Tensor | None = None
         for idx, blk in enumerate(self.blocks):
@@ -506,6 +545,7 @@ class TeacherModel(nn.Module):
         latents: torch.Tensor,
         latent_lens: torch.Tensor,
         *,
+        speaker_ids: torch.Tensor | None = None,
         dur_weight: float = 1.0,
         aux_weight: float = 0.1,
         use_aux: bool = True,
@@ -550,20 +590,39 @@ class TeacherModel(nn.Module):
         text_cond_in = text_cond_in * valid_lat.unsqueeze(-1).to(text_cond_in.dtype)
 
         # 3. Rectified flow matching
+        dit_spk: torch.Tensor | None = None
+        dur_spk: torch.Tensor | None = None
+        if self.speaker_emb is not None:
+            spk_base = _prepare_speaker_ids(speaker_ids, bsz, device)
+            drop_spk = torch.rand(bsz, device=device) < self.cfg.p_speaker_drop
+            dit_spk = torch.where(drop_spk | drop_all, torch.zeros_like(spk_base), spk_base)
+            dur_spk = torch.where(drop_spk, torch.zeros_like(spk_base), spk_base)
+
         t = self.sample_t(bsz, device=device)
         noise = torch.randn_like(latents)
         t_view = t.view(bsz, 1, 1).to(latents.dtype)
         x_t = (1.0 - t_view) * noise + t_view * latents
         target_v = latents - noise
 
-        v_pred, aux_logits = self.forward_dit(
-            x_t=x_t,
-            context=context,
-            text_cond=text_cond_in,
-            t=t,
-            valid_mask=valid_lat,
-            return_aux=use_aux,
-        )
+        if dit_spk is not None:
+            v_pred, aux_logits = self.forward_dit(
+                x_t=x_t,
+                context=context,
+                text_cond=text_cond_in,
+                t=t,
+                valid_mask=valid_lat,
+                speaker_ids=dit_spk,
+                return_aux=use_aux,
+            )
+        else:
+            v_pred, aux_logits = self.forward_dit(
+                x_t=x_t,
+                context=context,
+                text_cond=text_cond_in,
+                t=t,
+                valid_mask=valid_lat,
+                return_aux=use_aux,
+            )
 
         # MSE loss strictly on masked non-padding frames
         loss_mask = (span_mask & valid_lat).unsqueeze(-1).float()
@@ -601,7 +660,11 @@ class TeacherModel(nn.Module):
         log_dur = torch.log1p(durations.float())
         ctx_log_dur = torch.where(dur_mask | ~valid_text, torch.zeros_like(log_dur), log_dur)
         pred_log_dur = self.duration_predictor(
-            text_ids, text_lens, ctx_log_dur, (dur_mask & valid_text).float()
+            text_ids,
+            text_lens,
+            ctx_log_dur,
+            (dur_mask & valid_text).float(),
+            speaker_ids=dur_spk,
         )
         dur_loss_mask = (dur_mask & valid_text).float()
         loss_dur = (
@@ -626,6 +689,7 @@ class TeacherModel(nn.Module):
         *,
         prompt_latents: torch.Tensor | None = None,
         prompt_latent_lens: torch.Tensor | None = None,
+        speaker: int | torch.Tensor | None = None,
         n_steps: int = 32,
         cfg_scale: float = 2.0,
         sway_coef: float = 0.0,
@@ -680,6 +744,10 @@ class TeacherModel(nn.Module):
             t_vals = t_grid[:-1]
             dts = [t_grid[i + 1] - t_grid[i] for i in range(n)]
 
+        spk_1b: torch.Tensor | None = (
+            _prepare_speaker_ids(speaker, bsz, device) if self.speaker_emb is not None else None
+        )
+        spk_2b: torch.Tensor | None = None
         use_cfg_any = cfg_t_min < cfg_t_max
         if use_cfg_any:
             zeros_ctx = torch.zeros_like(context)
@@ -687,17 +755,33 @@ class TeacherModel(nn.Module):
             valid_2b = torch.cat([valid_lat, valid_lat], dim=0)
             ctx_2b = torch.cat([context, zeros_ctx], dim=0)
             txt_2b = torch.cat([text_cond, zeros_txt], dim=0)
+            if spk_1b is not None:
+                spk_2b = torch.cat([spk_1b, torch.zeros_like(spk_1b)], dim=0)
 
         for t_val, dt in zip(t_vals, dts, strict=True):
             if use_cfg_any and cfg_t_min <= t_val <= cfg_t_max:
                 t_2b = torch.full((2 * bsz,), t_val, device=device, dtype=torch.float32)
                 x_2b = torch.cat([x, x], dim=0)
-                v_2b, _ = self.forward_dit(x_2b, ctx_2b, txt_2b, t_2b, valid_2b, return_aux=False)
+                if spk_2b is not None:
+                    v_2b, _ = self.forward_dit(
+                        x_2b, ctx_2b, txt_2b, t_2b, valid_2b, speaker_ids=spk_2b, return_aux=False
+                    )
+                else:
+                    v_2b, _ = self.forward_dit(
+                        x_2b, ctx_2b, txt_2b, t_2b, valid_2b, return_aux=False
+                    )
                 v_cond, v_uncond = v_2b.chunk(2, dim=0)
                 v = v_cond + cfg_scale * (v_cond - v_uncond)
             else:
                 t_1b = torch.full((bsz,), t_val, device=device, dtype=torch.float32)
-                v, _ = self.forward_dit(x, context, text_cond, t_1b, valid_lat, return_aux=False)
+                if spk_1b is not None:
+                    v, _ = self.forward_dit(
+                        x, context, text_cond, t_1b, valid_lat, speaker_ids=spk_1b, return_aux=False
+                    )
+                else:
+                    v, _ = self.forward_dit(
+                        x, context, text_cond, t_1b, valid_lat, return_aux=False
+                    )
             x = (x + dt * v) * valid_lat.unsqueeze(-1).to(x.dtype)
 
         return x, latent_lens

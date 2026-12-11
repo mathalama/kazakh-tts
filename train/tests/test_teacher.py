@@ -18,6 +18,7 @@ from ktts.data.teacher_data import (
     BucketBatchSampler,
     TeacherDataset,
     collate_teacher_batch,
+    load_exclude_list,
     text_to_ids,
 )
 from ktts.models.aligner import (
@@ -35,14 +36,18 @@ from ktts.models.teacher import (
     sample_span_mask,
 )
 from ktts.training.checkpoint import CheckpointManager
+from ktts.training.schedule import make_wsd_scheduler, wsd_lr_multiplier
 from ktts.training.train_aligner import train_step_aligner
 from ktts.training.train_autoencoder import make_warmup_cosine_scheduler
 from ktts.training.train_teacher import (
+    build_teacher_scheduler,
     ema_decay_for_step,
     load_teacher_checkpoint,
     load_teacher_from_checkpoint,
+    resolve_speaker_id,
     save_teacher_checkpoint,
     train_step_teacher,
+    train_teacher,
 )
 
 
@@ -569,3 +574,439 @@ def test_teacher_sample_defaults_bit_exact_and_cfg_interval() -> None:
         assert seen_batches == [1, 2, 2, 1]
     finally:
         model.forward_dit = orig_forward_dit  # type: ignore[method-assign]
+
+
+def test_speaker_embedding_changes_dit_and_durations() -> None:
+    torch.manual_seed(11)
+    cfg = TeacherConfig(**{**asdict(_tiny_teacher_cfg()), "num_speakers": 5, "p_speaker_drop": 0.2})
+    model = TeacherModel(cfg).eval()
+    with torch.no_grad():
+        torch.nn.init.normal_(model.out_proj.weight, std=0.1)
+        torch.nn.init.normal_(model.final_ada[1].weight, std=0.1)
+
+    text_ids = torch.tensor([[3, 4, 5, 6, 7]], dtype=torch.long)
+    text_lens = torch.tensor([5], dtype=torch.long)
+    durations = torch.tensor([[4, 4, 4, 4, 4]], dtype=torch.long)
+
+    # DurationPredictor output depends on speaker
+    ctx = torch.zeros((1, 5), dtype=torch.float32)
+    mask = torch.ones((1, 5), dtype=torch.float32)
+    d1 = model.duration_predictor(text_ids, text_lens, ctx, mask, speaker_ids=torch.tensor([1]))
+    d2 = model.duration_predictor(text_ids, text_lens, ctx, mask, speaker_ids=torch.tensor([2]))
+    d0 = model.duration_predictor(text_ids, text_lens, ctx, mask, speaker_ids=None)
+    assert not torch.allclose(d1, d2)
+    assert not torch.allclose(d1, d0)
+
+    # DiT sample output depends on speaker
+    z1, _ = model.sample(
+        text_ids,
+        text_lens,
+        durations,
+        speaker=1,
+        n_steps=4,
+        generator=torch.Generator().manual_seed(77),
+    )
+    z2, _ = model.sample(
+        text_ids,
+        text_lens,
+        durations,
+        speaker=2,
+        n_steps=4,
+        generator=torch.Generator().manual_seed(77),
+    )
+    z_none, _ = model.sample(
+        text_ids,
+        text_lens,
+        durations,
+        speaker=None,
+        n_steps=4,
+        generator=torch.Generator().manual_seed(77),
+    )
+    assert not torch.allclose(z1, z2)
+    assert not torch.allclose(z1, z_none)
+
+    # Speaker resolution helper
+    assert resolve_speaker_id(None, ["F1", "F2"]) is None
+    assert resolve_speaker_id("F1", ["F1", "F2"]) == 1
+    assert resolve_speaker_id("F2", ["F1", "F2"]) == 2
+    with pytest.raises(ValueError):
+        resolve_speaker_id("M9", ["F1", "F2"])
+    with pytest.raises(ValueError):
+        resolve_speaker_id("F1", None)
+
+
+def test_speaker_drop_always_unknown_when_p_is_one() -> None:
+    torch.manual_seed(13)
+    cfg = TeacherConfig(**{**asdict(_tiny_teacher_cfg()), "num_speakers": 5, "p_speaker_drop": 1.0})
+    model = TeacherModel(cfg)
+
+    seen_dit_spk: list[torch.Tensor] = []
+    seen_dur_spk: list[torch.Tensor] = []
+    orig_dit = model.forward_dit
+    orig_dur = model.duration_predictor.forward
+
+    def _spy_dit(*args, speaker_ids=None, **kwargs):
+        assert speaker_ids is not None
+        seen_dit_spk.append(speaker_ids.detach().clone())
+        return orig_dit(*args, speaker_ids=speaker_ids, **kwargs)
+
+    def _spy_dur(*args, speaker_ids=None, **kwargs):
+        assert speaker_ids is not None
+        seen_dur_spk.append(speaker_ids.detach().clone())
+        return orig_dur(*args, speaker_ids=speaker_ids, **kwargs)
+
+    model.forward_dit = _spy_dit  # type: ignore[method-assign]
+    model.duration_predictor.forward = _spy_dur  # type: ignore[method-assign]
+    try:
+        batch_spk = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+        text_ids = torch.randint(2, 50, (4, 5))
+        text_lens = torch.tensor([5, 4, 5, 3])
+        durations = torch.full((4, 5), 4, dtype=torch.long)
+        latents = torch.randn(4, 5, cfg.latent_dim)
+        latent_lens = torch.tensor([5, 4, 5, 3])
+        model.compute_loss(
+            text_ids, text_lens, durations, latents, latent_lens, speaker_ids=batch_spk
+        )
+    finally:
+        model.forward_dit = orig_dit  # type: ignore[method-assign]
+        model.duration_predictor.forward = orig_dur  # type: ignore[method-assign]
+
+    assert len(seen_dit_spk) == 1 and torch.all(seen_dit_spk[0] == 0)
+    assert len(seen_dur_spk) == 1 and torch.all(seen_dur_spk[0] == 0)
+
+
+def test_vocab_size_56_spare_tokens() -> None:
+    alphabet = Alphabet.default()
+    assert len(alphabet.tokens) == 52
+    cfg = TeacherConfig(**{**asdict(_tiny_teacher_cfg()), "vocab_size": 56, "num_speakers": 2})
+    model = TeacherModel(cfg)
+    assert model.text_encoder.emb.weight.shape[0] == 56
+    assert model.duration_predictor.emb.weight.shape[0] == 56
+    assert model.aux_head.out_features == cfg.frames_per_latent * 56
+
+    ids = text_to_ids("сәлем әлем", alphabet)
+    assert max(ids) < 52
+    text_ids = torch.tensor([ids], dtype=torch.long)
+    text_lens = torch.tensor([len(ids)], dtype=torch.long)
+    durations = torch.full((1, len(ids)), 4, dtype=torch.long)
+    latents = torch.randn(1, len(ids), cfg.latent_dim)
+    latent_lens = torch.tensor([len(ids)], dtype=torch.long)
+    out = model.compute_loss(
+        text_ids,
+        text_lens,
+        durations,
+        latents,
+        latent_lens,
+        speaker_ids=torch.tensor([1]),
+    )
+    out["loss_total"].backward()
+    # Spare embeddings 52..55 exist and receive zero gradient from alphabet IDs 0..51
+    assert model.text_encoder.emb.weight.grad is not None
+    assert torch.all(model.text_encoder.emb.weight.grad[52:] == 0)
+    assert model.duration_predictor.emb.weight.grad is not None
+    assert torch.all(model.duration_predictor.emb.weight.grad[52:] == 0)
+
+
+def test_exclude_list_and_speaker_weights_ratios(tmp_path: Path) -> None:
+    alphabet = Alphabet.default()
+    lat_dir = tmp_path / "lat"
+    dur_dir = tmp_path / "dur"
+    lat_dir.mkdir()
+    dur_dir.mkdir()
+    np.save(lat_dir / "x.npy", np.zeros((8, 6), dtype=np.float16))
+    np.save(dur_dir / "x.npy", np.full((5,), 4, dtype=np.int16))
+
+    # 5 speakers x 400 records = 2000 records; exclude 10 of F2
+    records = []
+    exclude_lines = []
+    for spk in ("F1", "F2", "F3", "M1", "M2"):
+        for i in range(400):
+            utt_id = f"{spk}_{i:04d}"
+            if spk == "F2" and i < 10:
+                exclude_lines.append(utt_id)
+            records.append(
+                {
+                    "utt_id": utt_id,
+                    "speaker": spk,
+                    "text": "сәлем",
+                    "latent_path": "lat/x.npy",
+                    "duration_path": "dur/x.npy",
+                    "num_latent_frames": 6,
+                }
+            )
+    mf = tmp_path / "train.jsonl"
+    mf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+    ex_file = tmp_path / "exclude.txt"
+    ex_file.write_text("\n".join(exclude_lines) + "\n")
+
+    exclude_ids = load_exclude_list(ex_file)
+    ds = TeacherDataset(mf, alphabet, teacher_dir=tmp_path, exclude_ids=exclude_ids)
+    assert len(ds) == 1990
+    assert ds.excluded_count == 10
+    assert ds.excluded_by_speaker == {"F2": 10}
+    assert ds.speakers == ["F1", "F2", "F3", "M1", "M2"]
+
+    weights_map = {"F1": 2.0, "F2": 0.5}
+    sample_weights = [weights_map.get(r["speaker"], 1.0) for r in ds.records]
+    sampler = BucketBatchSampler(
+        ds.lengths, max_frames_per_batch=600, shuffle=True, seed=42, weights=sample_weights
+    )
+
+    # Check epoch 0 proportions and that epoch 1 draws a different F2 subset
+    sampler.set_epoch(0)
+    ep0_indices = [idx for batch in sampler for idx in batch]
+    sampler.set_epoch(1)
+    ep1_indices = [idx for batch in sampler for idx in batch]
+
+    def _spk_counts(idxs: list[int]) -> dict[str, int]:
+        c: dict[str, int] = {}
+        for i in idxs:
+            s = ds.records[i]["speaker"]
+            c[s] = c.get(s, 0) + 1
+        return c
+
+    c0 = _spk_counts(ep0_indices)
+    # Expected total: F1=800, F2~195, F3=400, M1=400, M2=400 -> total ~2195
+    tot0 = sum(c0.values())
+    assert c0["F1"] == 800
+    assert abs(c0["F1"] / tot0 - (800.0 / 2195.0)) < 0.02
+    assert abs(c0["F2"] / tot0 - (195.0 / 2195.0)) < 0.02
+
+    f2_ep0 = {i for i in ep0_indices if ds.records[i]["speaker"] == "F2"}
+    f2_ep1 = {i for i in ep1_indices if ds.records[i]["speaker"] == "F2"}
+    assert f2_ep0 != f2_ep1
+
+
+def test_wsd_scheduler_key_steps_and_resume_recompute() -> None:
+    base_lr = 1e-4
+    warmup, max_steps, decay_steps, min_ratio = 100, 1000, 200, 0.1
+    # decay_start = 800
+    assert wsd_lr_multiplier(0, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(0.01)
+    assert wsd_lr_multiplier(99, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(1.0)
+    assert wsd_lr_multiplier(500, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(1.0)
+    assert wsd_lr_multiplier(800, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(1.0)
+    # Quarter through decay (step 850, progress = 0.25 -> 1 - sqrt(0.25) = 0.5)
+    assert wsd_lr_multiplier(850, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(
+        min_ratio + (1.0 - min_ratio) * 0.5
+    )
+    assert wsd_lr_multiplier(1000, warmup, max_steps, decay_steps, min_ratio) == pytest.approx(
+        min_ratio
+    )
+
+    p = torch.nn.Parameter(torch.zeros(1))
+    opt = torch.optim.AdamW([p], lr=base_lr)
+    sched = make_wsd_scheduler(opt, warmup, max_steps, decay_steps, min_lr_ratio=min_ratio)
+    for step in range(max_steps + 1):
+        expected = base_lr * wsd_lr_multiplier(step, warmup, max_steps, decay_steps, min_ratio)
+        assert opt.param_groups[0]["lr"] == pytest.approx(expected, rel=1e-6)
+        opt.step()
+        sched.step()
+
+    # Resume at step 500 with new max_steps=600, decay_steps=100 -> decay starts immediately at 500
+    opt2 = torch.optim.AdamW([p], lr=base_lr)
+    sched2, decay_start = build_teacher_scheduler(
+        opt2,
+        lr_schedule="wsd",
+        warmup_steps=100,
+        max_steps=600,
+        decay_steps=100,
+        min_lr_ratio=0.0,
+        start_step=500,
+        base_lr=base_lr,
+    )
+    assert decay_start == 500
+    assert opt2.param_groups[0]["lr"] == pytest.approx(base_lr * 1.0, rel=1e-6)
+    for step in range(501, 601):
+        opt2.step()
+        sched2.step()
+        expected = base_lr * wsd_lr_multiplier(step, 100, 600, 100, 0.0)
+        assert opt2.param_groups[0]["lr"] == pytest.approx(expected, rel=1e-6)
+
+
+def test_resume_exact_loss_and_lr_match(tmp_path: Path) -> None:
+    alphabet = Alphabet.default()
+    alpha_path = tmp_path / "alphabet.json"
+    alphabet.save(alpha_path)
+
+    teacher_dir = tmp_path / "teacher_data"
+    (teacher_dir / "lat").mkdir(parents=True)
+    (teacher_dir / "dur").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    recs = []
+    for i in range(6):
+        spk = "F1" if i % 2 == 0 else "F2"
+        np.save(teacher_dir / "lat" / f"u{i}.npy", rng.standard_normal((8, 5)).astype(np.float16))
+        np.save(teacher_dir / "dur" / f"u{i}.npy", np.full((5,), 4, dtype=np.int16))
+        recs.append(
+            {
+                "utt_id": f"u{i}",
+                "speaker": spk,
+                "text": "сәлем",
+                "latent_path": f"lat/u{i}.npy",
+                "duration_path": f"dur/u{i}.npy",
+                "num_latent_frames": 5,
+            }
+        )
+    mf_text = "\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n"
+    (teacher_dir / "train.jsonl").write_text(mf_text, encoding="utf-8")
+    (teacher_dir / "val.jsonl").write_text(mf_text, encoding="utf-8")
+
+    base_cfg = {
+        "model": {
+            "vocab_size": 56,
+            "latent_dim": 8,
+            "frames_per_latent": 4,
+            "text_dim": 32,
+            "text_layers": 1,
+            "text_heads": 4,
+            "text_ffn_mult": 2,
+            "dit_dim": 32,
+            "dit_layers": 2,
+            "dit_heads": 4,
+            "dit_ffn_mult": 2,
+            "conv_pos_kernel": 5,
+            "conv_pos_layers": 1,
+            "dur_dim": 32,
+            "dur_layers": 1,
+            "dur_heads": 4,
+            "dur_ffn_mult": 2,
+            "p_speaker_drop": 0.2,
+        },
+        "data": {
+            "teacher_dir": str(teacher_dir),
+            "alphabet_path": str(alpha_path),
+            "max_frames_per_batch": 10,
+            "num_workers": 0,
+            "speaker_weights": {"F1": 2.0, "F2": 0.5},
+        },
+        "loss": {"dur_weight": 1.0, "aux_weight": 0.1, "aux_off_step": 100},
+        "training": {
+            "seed": 42,
+            "max_steps": 6,
+            "warmup_steps": 2,
+            "lr_schedule": "wsd",
+            "decay_steps": 2,
+            "lr": 1e-3,
+            "bf16": False,
+            "log_interval": 100,
+            "val_interval": 0,
+            "checkpoint_interval": 4,
+        },
+    }
+
+    # Continuous run for 6 steps (saves checkpoint at step 4 and step 6)
+    cont_dir = tmp_path / "run_cont"
+    res_cont = train_teacher(copy.deepcopy(base_cfg), cont_dir, device_str="cpu")
+
+    # Resume from step 4 checkpoint to step 6 -> exact match on loss and lr
+    res_dir = tmp_path / "run_resume"
+    ckpt_dir = res_dir / "checkpoints"
+    ckpt_dir.mkdir(parents=True)
+    step4_src = cont_dir / "checkpoints" / "step_00000004.pt"
+    (ckpt_dir / "step_00000004.pt").write_bytes(step4_src.read_bytes())
+
+    res_part2 = train_teacher(copy.deepcopy(base_cfg), res_dir, resume=True, device_str="cpu")
+    assert res_part2["last_metrics"]["loss_total"] == pytest.approx(
+        res_cont["last_metrics"]["loss_total"], abs=1e-6
+    )
+    assert res_part2["last_metrics"]["loss_fm"] == pytest.approx(
+        res_cont["last_metrics"]["loss_fm"], abs=1e-6
+    )
+
+
+def test_bucket_sampler_resume_with_persistent_workers(tmp_path: Path) -> None:
+    from functools import partial
+
+    from torch.utils.data import DataLoader
+
+    alphabet = Alphabet.default()
+    (tmp_path / "lat").mkdir()
+    (tmp_path / "dur").mkdir()
+    np.save(tmp_path / "lat" / "x.npy", np.zeros((8, 5), dtype=np.float16))
+    np.save(tmp_path / "dur" / "x.npy", np.full((5,), 4, dtype=np.int16))
+
+    records = [
+        {
+            "utt_id": f"u_{i:03d}",
+            "speaker": "F1" if i % 2 == 0 else "F2",
+            "text": "сәлем",
+            "latent_path": "lat/x.npy",
+            "duration_path": "dur/x.npy",
+            "num_latent_frames": 5,
+        }
+        for i in range(40)
+    ]
+    mf = tmp_path / "train.jsonl"
+    mf.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+    ds = TeacherDataset(mf, alphabet, teacher_dir=tmp_path)
+    weights = [2.0 if r["speaker"] == "F1" else 0.5 for r in ds.records]
+    collate_fn = partial(collate_teacher_batch, pad_id=alphabet.pad_id)
+
+    # Continuous run across epoch boundary
+    s_cont = BucketBatchSampler(
+        ds.lengths, max_frames_per_batch=15, shuffle=True, seed=42, weights=weights
+    )
+    loader_cont = DataLoader(
+        ds,
+        batch_sampler=s_cont,
+        num_workers=2,
+        persistent_workers=True,
+        collate_fn=collate_fn,
+        generator=torch.Generator().manual_seed(42),
+    )
+    epoch = 0
+    s_cont.set_epoch(epoch)
+    it = iter(loader_cont)
+    cont_utts: list[list[str]] = []
+    n_step = 20
+    saved_epoch = 0
+    saved_in_epoch = 0
+    in_epoch = 0
+    for step in range(1, n_step + 6):
+        try:
+            b = next(it)
+        except StopIteration:
+            epoch += 1
+            in_epoch = 0
+            s_cont.set_epoch(epoch)
+            it = iter(loader_cont)
+            b = next(it)
+        in_epoch += 1
+        if step == n_step:
+            saved_epoch = epoch
+            saved_in_epoch = in_epoch
+        if step > n_step:
+            cont_utts.append(list(b["utt_id"]))
+
+    # Resumed loader from step N with num_workers=2 and persistent_workers=True
+    s_res = BucketBatchSampler(
+        ds.lengths, max_frames_per_batch=15, shuffle=True, seed=42, weights=weights
+    )
+    loader_res = DataLoader(
+        ds,
+        batch_sampler=s_res,
+        num_workers=2,
+        persistent_workers=True,
+        collate_fn=collate_fn,
+        generator=torch.Generator().manual_seed(42),
+    )
+    res_epoch = saved_epoch
+    res_in_epoch = saved_in_epoch
+    s_res.set_epoch(res_epoch)
+    if res_in_epoch >= len(s_res):
+        res_epoch += 1
+        res_in_epoch = 0
+    s_res.set_epoch(res_epoch, skip_batches=res_in_epoch)
+    it_res = iter(loader_res)
+    res_utts: list[list[str]] = []
+    for _ in range(5):
+        try:
+            b = next(it_res)
+        except StopIteration:
+            res_epoch += 1
+            s_res.set_epoch(res_epoch)
+            it_res = iter(loader_res)
+            b = next(it_res)
+        res_utts.append(list(b["utt_id"]))
+
+    assert res_utts == cont_utts

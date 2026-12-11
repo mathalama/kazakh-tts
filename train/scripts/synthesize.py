@@ -15,7 +15,11 @@ from ktts.data.teacher_data import text_to_ids
 from ktts.paths import get_data_paths
 from ktts.training.train_aligner import load_aligner_from_checkpoint
 from ktts.training.train_autoencoder import load_autoencoder_from_checkpoint
-from ktts.training.train_teacher import load_teacher_from_checkpoint, synthesize_from_ids
+from ktts.training.train_teacher import (
+    load_teacher_from_checkpoint,
+    resolve_speaker_id,
+    synthesize_from_ids,
+)
 
 
 def _load_prompt_context(
@@ -80,6 +84,7 @@ def main() -> int:
         default=None,
         help="Transcript of --prompt-wav (required if --prompt-wav is given).",
     )
+    parser.add_argument("--speaker", default=None, help="Optional speaker label (e.g. F1).")
     parser.add_argument("--alphabet", type=Path, default=None, help="Path to alphabet.json.")
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument("--n-steps", type=int, default=32, help="Euler ODE steps.")
@@ -124,6 +129,7 @@ def main() -> int:
     )
 
     target_ids = text_to_ids(args.text, alphabet)
+    speaker_id = resolve_speaker_id(args.speaker, extra.get("speakers"))
 
     prompt_ids: list[int] | None = None
     prompt_durs: torch.Tensor | None = None
@@ -153,6 +159,7 @@ def main() -> int:
         prompt_ids=prompt_ids,
         prompt_durations=prompt_durs,
         prompt_latents=prompt_lats,
+        speaker_id=speaker_id,
         n_steps=args.n_steps,
         cfg_scale=args.cfg_scale,
         sway_coef=args.sway,

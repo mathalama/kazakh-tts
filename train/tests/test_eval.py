@@ -7,7 +7,12 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from ktts.eval.audio_metrics import compute_audio_metrics, evaluate_directories, evaluate_wav_pair
+from ktts.eval.audio_metrics import (
+    compute_audio_metrics,
+    evaluate_directories,
+    evaluate_wav_pair,
+    pause_noise,
+)
 from ktts.eval.audit import audit_waveform, make_blind_ab, score_blind_ab, summarize_audit_rows
 from ktts.eval.cer import compute_cer, normalize_for_cer
 from ktts.eval.samples import collect_samples, pairs_from_directories
@@ -155,3 +160,36 @@ def test_blind_ab_make_and_score_known_p(tmp_path: Path) -> None:
     assert scored["wins_a"] == 9
     assert scored["wins_b"] == 1
     assert abs(scored["p_value"] - (22.0 / 1024.0)) < 1e-12
+
+
+def test_pause_noise_white_noise_and_pure_sine() -> None:
+    sr = 24000
+    # 1. Pure sine wave without noise -> no pause frames
+    t_sine = np.arange(int(sr * 1.0), dtype=np.float32) / sr
+    sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * t_sine)).astype(np.float32)
+    res_sine = pause_noise(sine, sr)
+    assert res_sine["pause_frac"] == 0.0
+    assert res_sine["band_0_1k_db"] is None
+    assert res_sine["band_1_4k_db"] is None
+    assert res_sine["band_4_12k_db"] is None
+    assert res_sine["spectral_flatness"] is None
+
+    # 2. Loud tone (0.5 s) + silence with white noise at -50 dBFS (2.0 s)
+    rng = np.random.default_rng(123)
+    noise_db = -50.0
+    sigma = 10.0 ** (noise_db / 20.0)
+    loud = (0.5 * np.sin(2.0 * np.pi * 440.0 * np.arange(int(sr * 0.5)) / sr)).astype(np.float32)
+    quiet = (sigma * rng.standard_normal(int(sr * 2.0))).astype(np.float32)
+    wav = np.concatenate([loud, quiet])
+
+    res = pause_noise(wav, sr)
+    assert 0.7 < float(res["pause_frac"]) < 0.85
+    # Expected band power for white noise spread across 0..12 kHz:
+    # 0-1 kHz = 1/12, 1-4 kHz = 3/12, 4-12 kHz = 8/12 of total sigma^2
+    exp_0_1 = noise_db + 10.0 * np.log10(1.0 / 12.0)
+    exp_1_4 = noise_db + 10.0 * np.log10(3.0 / 12.0)
+    exp_4_12 = noise_db + 10.0 * np.log10(8.0 / 12.0)
+    assert abs(float(res["band_0_1k_db"]) - exp_0_1) < 1.0
+    assert abs(float(res["band_1_4k_db"]) - exp_1_4) < 1.0
+    assert abs(float(res["band_4_12k_db"]) - exp_4_12) < 1.0
+    assert 0.4 < float(res["spectral_flatness"]) <= 1.0

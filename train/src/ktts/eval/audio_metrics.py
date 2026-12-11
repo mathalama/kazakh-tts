@@ -231,3 +231,87 @@ def evaluate_directories(
 def save_audio_report(report: dict[str, Any], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def pause_noise(
+    wav: np.ndarray,
+    sr: int,
+    *,
+    win_ms: float = 25.0,
+    hop_ms: float = 10.0,
+    rel_threshold_db: float = 35.0,
+    eps: float = 1e-12,
+) -> dict[str, float | None]:
+    """Measure pause-frame noise level in 0-1, 1-4, 4-12 kHz bands and spectral flatness."""
+    x = np.asarray(wav, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+
+    win_len = max(1, int(round(win_ms * 1e-3 * sr)))
+    hop_len = max(1, int(round(hop_ms * 1e-3 * sr)))
+    if len(x) < win_len:
+        return {
+            "pause_frac": 0.0,
+            "band_0_1k_db": None,
+            "band_1_4k_db": None,
+            "band_4_12k_db": None,
+            "spectral_flatness": None,
+        }
+
+    n_frames = 1 + (len(x) - win_len) // hop_len
+    starts = np.arange(n_frames) * hop_len
+    idx = starts[:, None] + np.arange(win_len)[None, :]
+    frames = x[idx]
+
+    frame_power = np.mean(frames * frames, axis=1)
+    frame_db = 10.0 * np.log10(np.maximum(frame_power, eps))
+    p95_db = float(np.percentile(frame_db, 95))
+    pause_mask = frame_db < (p95_db - rel_threshold_db)
+    pause_frac = float(np.mean(pause_mask))
+
+    if not np.any(pause_mask):
+        return {
+            "pause_frac": 0.0,
+            "band_0_1k_db": None,
+            "band_1_4k_db": None,
+            "band_4_12k_db": None,
+            "spectral_flatness": None,
+        }
+
+    p_frames = frames[pause_mask]
+    window = np.hanning(win_len) if win_len > 1 else np.ones(1, dtype=np.float64)
+    spec = np.fft.rfft(p_frames * window[None, :], axis=1)
+    freqs = np.fft.rfftfreq(win_len, d=1.0 / float(sr))
+
+    bin_weights = np.full(spec.shape[1], 2.0, dtype=np.float64)
+    bin_weights[0] = 1.0
+    if win_len % 2 == 0:
+        bin_weights[-1] = 1.0
+    denom = float(win_len) * float(np.sum(window * window))
+    bin_power = (np.abs(spec) ** 2) * (bin_weights[None, :] / max(denom, eps))
+
+    def _band_db(f_lo: float, f_hi: float, inclusive_hi: bool = False) -> float | None:
+        if inclusive_hi:
+            mask = (freqs >= f_lo) & (freqs <= f_hi)
+        else:
+            mask = (freqs >= f_lo) & (freqs < f_hi)
+        if not np.any(mask):
+            return None
+        band_pow = np.sum(bin_power[:, mask], axis=1)
+        return float(10.0 * np.log10(max(float(np.mean(band_pow)), eps)))
+
+    psd = np.maximum(bin_power, eps)
+    flatness = np.exp(np.mean(np.log(psd), axis=1)) / np.mean(psd, axis=1)
+
+    return {
+        "pause_frac": pause_frac,
+        "band_0_1k_db": _band_db(0.0, 1000.0),
+        "band_1_4k_db": _band_db(1000.0, 4000.0),
+        "band_4_12k_db": _band_db(4000.0, 12000.0, inclusive_hi=True),
+        "spectral_flatness": float(np.mean(flatness)),
+    }
+
+
+def pause_noise_file(wav_path: Path) -> dict[str, float | None]:
+    wav, sr = sf.read(str(wav_path), dtype="float32", always_2d=False)
+    return pause_noise(wav, int(sr))

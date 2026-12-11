@@ -27,6 +27,15 @@ def main() -> int:
     parser.add_argument("--device", default=None, help="Device override (cuda, cpu).")
     parser.add_argument("--max-steps", type=int, default=None, help="Override training.max_steps.")
     parser.add_argument(
+        "--decay-steps", type=int, default=None, help="Override training.decay_steps."
+    )
+    parser.add_argument(
+        "--lr-schedule",
+        choices=["cosine", "wsd"],
+        default=None,
+        help="Override training.lr_schedule.",
+    )
+    parser.add_argument(
         "--max-frames-per-batch",
         type=int,
         default=None,
@@ -46,6 +55,10 @@ def main() -> int:
         config["data"]["autoencoder_checkpoint"] = str(args.autoencoder.expanduser().resolve())
     if args.max_steps is not None:
         config["training"]["max_steps"] = args.max_steps
+    if args.decay_steps is not None:
+        config["training"]["decay_steps"] = args.decay_steps
+    if args.lr_schedule is not None:
+        config["training"]["lr_schedule"] = args.lr_schedule
     if args.max_frames_per_batch is not None:
         config["data"]["max_frames_per_batch"] = args.max_frames_per_batch
     if args.log_interval is not None:
