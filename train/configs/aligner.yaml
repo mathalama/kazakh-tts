@@ -1,0 +1,38 @@
+model:
+  sample_rate: 24000
+  n_fft: 960
+  hop_length: 240
+  win_length: 960
+  n_mels: 80
+  f_min: 0.0
+  f_max: 12000.0
+  dim: 256
+  temperature: 0.0005
+  beta_binomial_scaling: 1.0
+
+data:
+  alphabet_path: manifests/kazakhtts2/alphabet.json
+  train_manifest: manifests/kazakhtts2/all/train.jsonl
+  val_manifest: manifests/kazakhtts2/all/val.jsonl
+  max_frames_per_batch: 16000
+  max_frames: 2000
+  num_workers: 4
+  val_image_samples: 4
+
+loss:
+  prior_end_step: 8000
+  bin_start_step: 6000
+  bin_weight: 1.0
+
+training:
+  seed: 42
+  max_steps: 20000
+  warmup_steps: 1000
+  lr: 1.0e-3
+  weight_decay: 0.01
+  grad_clip: 1.0
+  bf16: true
+  log_interval: 100
+  val_interval: 1000
+  checkpoint_interval: 2000
+  keep_last_checkpoints: 3

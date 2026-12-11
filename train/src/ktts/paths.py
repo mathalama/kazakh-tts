@@ -65,6 +65,10 @@ class DataPaths:
     def runs(self) -> Path:
         return self.root / "runs"
 
+    @property
+    def teacher(self) -> Path:
+        return self.root / "teacher"
+
 
 def get_data_dir(override: str | Path | None = None) -> Path:
     """Resolve KTTS_DATA from explicit override or environment variable."""
