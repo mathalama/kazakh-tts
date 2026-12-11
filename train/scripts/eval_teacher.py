@@ -16,12 +16,38 @@ from tqdm import tqdm
 from ktts.data.dataset import load_manifest
 from ktts.data.prepare import Alphabet, resample_audio
 from ktts.data.teacher_data import text_to_ids
+from ktts.eval.audio_metrics import pause_noise_file
 from ktts.eval.audit import WavLMSpeakerEmbedder, audit_wav_file
 from ktts.eval.cer import KazakhWhisperASR, compute_cer
 from ktts.paths import get_data_paths
 from ktts.training.train_aligner import load_aligner_from_checkpoint
 from ktts.training.train_autoencoder import load_autoencoder_from_checkpoint
-from ktts.training.train_teacher import load_teacher_from_checkpoint, synthesize_from_ids
+from ktts.training.train_teacher import (
+    load_teacher_from_checkpoint,
+    resolve_speaker_id,
+    synthesize_from_ids,
+)
+
+
+def _summarize_pause_noise(rows: list[dict[str, float | None]]) -> dict[str, float | None]:
+    keys = ("pause_frac", "band_0_1k_db", "band_1_4k_db", "band_4_12k_db", "spectral_flatness")
+    out: dict[str, float | None] = {}
+    for k in keys:
+        vals = [float(r[k]) for r in rows if r.get(k) is not None]
+        out[k] = round(float(np.mean(vals)), 4) if vals else None
+    return out
+
+
+def _diff_pause_noise(
+    synth: dict[str, float | None],
+    orig: dict[str, float | None],
+) -> dict[str, float | None]:
+    keys = ("pause_frac", "band_0_1k_db", "band_1_4k_db", "band_4_12k_db", "spectral_flatness")
+    out: dict[str, float | None] = {}
+    for k in keys:
+        sv, ov = synth.get(k), orig.get(k)
+        out[k] = round(float(sv - ov), 4) if (sv is not None and ov is not None) else None
+    return out
 
 
 def _resolve_audio(raw_path: str, data_root: Path | None) -> Path:
@@ -134,6 +160,7 @@ def main() -> int:
         action="store_true",
         help="Skip unprompted synthesis and metrics.",
     )
+    parser.add_argument("--speaker", default=None, help="Optional speaker label (e.g. F1).")
     parser.add_argument("--data-dir", type=Path, default=None, help="Override KTTS_DATA.")
     parser.add_argument(
         "--num-samples",
@@ -172,6 +199,7 @@ def main() -> int:
 
     teacher_path = args.teacher.expanduser().resolve()
     teacher, t_step, extra = load_teacher_from_checkpoint(teacher_path, device=dev, use_ema=True)
+    speaker_id = resolve_speaker_id(args.speaker, extra.get("speakers"))
     aligner = None
     mel_extractor = None
     if args.aligner is not None:
@@ -265,6 +293,7 @@ def main() -> int:
     audio_secs_u: list[float] = []
 
     synth_kwargs = {
+        "speaker_id": speaker_id,
         "n_steps": args.n_steps,
         "cfg_scale": args.cfg_scale,
         "sway_coef": args.sway,
@@ -398,9 +427,12 @@ def main() -> int:
                 e_su = embedder.embed_file(unprompted_wav_paths[idx])
                 sim_unprompted.append(float(torch.dot(e_su, e_prompt).item()))
 
-    # Audio audit (noise floor & SNR) per generated WAV
+    # Audio audit (noise floor & SNR) and pause noise per WAV
     audits_p = [audit_wav_file(p) for p in prompted_wav_paths]
     audits_u = [audit_wav_file(p) for p in unprompted_wav_paths]
+    pause_orig = [pause_noise_file(p) for p in orig_paths]
+    pause_p = [pause_noise_file(p) for p in prompted_wav_paths]
+    pause_u = [pause_noise_file(p) for p in unprompted_wav_paths]
 
     items_report: list[dict[str, Any]] = []
     for idx, item_id in enumerate(item_ids):
@@ -433,6 +465,7 @@ def main() -> int:
         "autoencoder_step": ae_step,
         "source": source_desc,
         "mode": "texts" if use_texts else "manifest",
+        "speaker": args.speaker,
         "fixed_prompt_wav": str(args.prompt_wav.expanduser().resolve()) if fixed_prompt else None,
         "num_samples": len(eval_entries),
         "n_steps": args.n_steps,
@@ -445,8 +478,11 @@ def main() -> int:
     if not use_texts:
         report["manifest"] = source_desc
 
+    pause_orig_summary: dict[str, float | None] | None = None
     if orig_paths:
         report["cer_original"] = round(compute_cer(references, hyps_orig), 6)
+        pause_orig_summary = _summarize_pause_noise(pause_orig)
+        report["pause_noise_original"] = pause_orig_summary
     if prompted_wav_paths:
         tot_audio_p = max(1e-6, sum(audio_secs_p))
         report["cer_prompted"] = round(compute_cer(references, hyps_prompted), 6)
@@ -458,6 +494,12 @@ def main() -> int:
             float(np.mean([a.noise_floor_db for a in audits_p])), 3
         )
         report["mean_snr_db_prompted"] = round(float(np.mean([a.snr_db for a in audits_p])), 3)
+        pause_p_summary = _summarize_pause_noise(pause_p)
+        report["pause_noise_prompted"] = pause_p_summary
+        if pause_orig_summary is not None:
+            report["pause_noise_prompted_diff_vs_orig"] = _diff_pause_noise(
+                pause_p_summary, pause_orig_summary
+            )
         report["rtf_prompted"] = round((sum(lat_times_p) + sum(dec_times_p)) / tot_audio_p, 5)
         report["mean_latent_ms_prompted"] = round(1000.0 * float(np.mean(lat_times_p)), 2)
         report["mean_decode_ms_prompted"] = round(1000.0 * float(np.mean(dec_times_p)), 2)
@@ -471,6 +513,12 @@ def main() -> int:
             float(np.mean([a.noise_floor_db for a in audits_u])), 3
         )
         report["mean_snr_db_unprompted"] = round(float(np.mean([a.snr_db for a in audits_u])), 3)
+        pause_u_summary = _summarize_pause_noise(pause_u)
+        report["pause_noise_unprompted"] = pause_u_summary
+        if pause_orig_summary is not None:
+            report["pause_noise_unprompted_diff_vs_orig"] = _diff_pause_noise(
+                pause_u_summary, pause_orig_summary
+            )
         report["rtf_unprompted"] = round((sum(lat_times_u) + sum(dec_times_u)) / tot_audio_u, 5)
 
     summary_only = dict(report)
