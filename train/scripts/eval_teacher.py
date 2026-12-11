@@ -65,7 +65,7 @@ def _pick_prompt_pairs(
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Select target phrases and random distinct 3-6 s same-speaker prompts."""
     rng = random.Random(seed)
-    pool_3_6 = [r for r in records if 3.0 <= float(r.get("duration_sec", 0.0)) <= 6.0]
+    pool_3_6 = [r for r in records if 3.0 <= float(r.get("duration", 0.0)) <= 6.0]
     if len(pool_3_6) < 2:
         pool_3_6 = list(records)
 
@@ -201,6 +201,7 @@ def main() -> int:
                 cfg_scale=args.cfg_scale,
                 seed=args.seed + i,
                 device=dev,
+                sep_id=alphabet.char_to_id.get(" "),
             )
             out_p = wav_prompted_dir / f"{rec['utt_id']}.wav"
             sf.write(str(out_p), np.clip(wav_p.numpy(), -1.0, 1.0), sr)

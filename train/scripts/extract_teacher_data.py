@@ -15,9 +15,9 @@ from tqdm import tqdm
 
 from ktts.data.dataset import load_manifest
 from ktts.data.prepare import Alphabet
-from ktts.data.teacher_data import load_exported_encoder
 from ktts.paths import get_data_paths
 from ktts.training.train_aligner import load_aligner_from_checkpoint
+from ktts.training.train_autoencoder import load_encoder_from_checkpoint
 
 
 def _resolve_audio(raw_path: str, data_root: Path | None) -> Path:
@@ -77,7 +77,7 @@ def extract_teacher_dataset(
 ) -> dict[str, Any]:
     """Extract float16 normalized latents and int16 100 Hz durations for each split."""
     dev = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    encoder, enc_meta = load_exported_encoder(encoder_path, device=dev)
+    encoder, enc_meta = load_encoder_from_checkpoint(encoder_path, device=dev)
     aligner, mel_extractor, aligner_step = load_aligner_from_checkpoint(aligner_path, device=dev)
     alphabet = Alphabet.load(alphabet_path)
 

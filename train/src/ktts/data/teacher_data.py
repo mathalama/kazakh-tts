@@ -1,4 +1,4 @@
-"""Datasets, bucket batching, text-to-ID wrapper, and encoder loading for teacher training."""
+"""Datasets, bucket batching, and text-to-ID wrapper for teacher training."""
 
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ from torch.utils.data import Dataset, Sampler
 from ktts.data.dataset import load_manifest
 from ktts.data.prepare import Alphabet
 from ktts.data.text import normalize_text
-from ktts.models.autoencoder import AudioEncoder
-from ktts.training.train_autoencoder import build_autoencoder_config
 
 
 def text_to_ids(text: str, alphabet: Alphabet) -> list[int]:
@@ -29,29 +27,6 @@ def text_to_ids(text: str, alphabet: Alphabet) -> list[int]:
     if not ids:
         raise ValueError(f"Normalized text produced empty token sequence: {text!r}")
     return ids
-
-
-def load_exported_encoder(
-    encoder_path: Path,
-    device: str | torch.device = "cpu",
-) -> tuple[AudioEncoder, dict[str, Any]]:
-    """Load an exported encoder file produced by scripts/export_encoder.py."""
-    payload = torch.load(encoder_path, map_location=device, weights_only=False)
-    if "encoder" not in payload or "model_config" not in payload:
-        raise ValueError(
-            f"Exported encoder file {encoder_path} must contain 'encoder' and 'model_config'"
-        )
-    cfg = build_autoencoder_config(payload["model_config"])
-    encoder = AudioEncoder(cfg).to(device)
-    encoder.load_state_dict(payload["encoder"])
-    encoder.eval()
-    meta = {
-        "step": int(payload.get("step", 0)),
-        "encoder_frozen": bool(payload.get("encoder_frozen", False)),
-        "encoder_frozen_since_step": payload.get("encoder_frozen_since_step"),
-        "model_config": payload["model_config"],
-    }
-    return encoder, meta
 
 
 def _resolve_path(path_str: str | Path, data_root: Path | None) -> Path:

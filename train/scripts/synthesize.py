@@ -153,6 +153,7 @@ def main() -> int:
         cfg_scale=args.cfg_scale,
         seed=args.seed,
         device=dev,
+        sep_id=alphabet.char_to_id.get(" "),
     )
 
     out_path = args.out.expanduser().resolve()
