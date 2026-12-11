@@ -27,6 +27,8 @@ class AutoencoderConfig:
     decoder_dim: int = 512
     decoder_intermediate_dim: int = 1536
     decoder_num_layers: int = 8
+    decoder_istft_impl: str = "torch"
+    decoder_mag_clamp: float = 100.0
 
     @property
     def mel_frame_rate_hz(self) -> float:
@@ -181,16 +183,93 @@ class AudioEncoder(nn.Module):
         return mean, logvar
 
 
-class ISTFTHead(nn.Module):
-    """Vocos-style ISTFT head predicting log-magnitude and phase in float32."""
+class MatmulISTFT(nn.Module):
+    """ONNX-exportable ISTFT using matrix inverse DFT and conv_transpose1d overlap-add."""
 
-    def __init__(self, dim: int, n_fft: int, hop_length: int, win_length: int) -> None:
+    def __init__(self, n_fft: int, hop_length: int, win_length: int) -> None:
         super().__init__()
         self.n_fft = n_fft
         self.hop_length = hop_length
         self.win_length = win_length
+        self.pad = n_fft // 2
+
+        window = torch.hann_window(win_length, dtype=torch.float32)
+        if win_length < n_fft:
+            left = (n_fft - win_length) // 2
+            right = n_fft - win_length - left
+            window = F.pad(window, (left, right))
+        elif win_length > n_fft:
+            raise ValueError(f"win_length ({win_length}) must be <= n_fft ({n_fft})")
+
+        n_freqs = n_fft // 2 + 1
+        n = torch.arange(n_fft, dtype=torch.float64).unsqueeze(1)  # (N, 1)
+        k = torch.arange(n_freqs, dtype=torch.float64).unsqueeze(0)  # (1, F)
+        angles = 2.0 * torch.pi * n * k / float(n_fft)
+
+        scale = torch.full((1, n_freqs), 2.0 / float(n_fft), dtype=torch.float64)
+        scale[0, 0] = 1.0 / float(n_fft)
+        if n_fft % 2 == 0:
+            scale[0, -1] = 1.0 / float(n_fft)
+
+        win_col = window.to(torch.float64).unsqueeze(1)
+        cos_basis = (win_col * scale * torch.cos(angles)).to(torch.float32)  # (N, F)
+        sin_basis = (-win_col * scale * torch.sin(angles)).to(torch.float32)  # (N, F)
+        basis = torch.cat([cos_basis, sin_basis], dim=1)  # (N, 2F)
+
+        ola_kernel = torch.eye(n_fft, dtype=torch.float32).unsqueeze(1)  # (N, 1, N)
+        window_sq = (window * window).view(1, 1, n_fft)  # (1, 1, N)
+
+        self.register_buffer("basis", basis, persistent=False)
+        self.register_buffer("ola_kernel", ola_kernel, persistent=False)
+        self.register_buffer("window_sq", window_sq, persistent=False)
+
+    def forward(
+        self,
+        real: torch.Tensor,
+        imag: torch.Tensor,
+        length: int | None = None,
+    ) -> torch.Tensor:
+        # real, imag: (B, F, T)
+        ri = torch.cat([real, imag], dim=1)  # (B, 2F, T)
+        frames = torch.matmul(self.basis, ri)  # (B, N, T)
+        wav = F.conv_transpose1d(frames, self.ola_kernel, stride=self.hop_length).squeeze(1)
+
+        ones = torch.ones_like(real[:1, :1, :])
+        env = F.conv_transpose1d(ones, self.window_sq, stride=self.hop_length).squeeze(0).squeeze(0)
+
+        start = self.pad
+        if length is not None:
+            wav = wav[:, start : start + length]
+            env = env[start : start + length].clamp_min(1e-8)
+        else:
+            wav = wav[:, start:-start]
+            env = env[start:-start].clamp_min(1e-8)
+        return wav / env
+
+
+class ISTFTHead(nn.Module):
+    """Vocos-style ISTFT head predicting log-magnitude and phase in float32."""
+
+    def __init__(
+        self,
+        dim: int,
+        n_fft: int,
+        hop_length: int,
+        win_length: int,
+        istft_impl: str = "torch",
+        mag_clamp: float = 100.0,
+    ) -> None:
+        super().__init__()
+        if istft_impl not in ("torch", "matmul"):
+            raise ValueError(f"Unsupported decoder_istft_impl={istft_impl!r}; use 'torch'|'matmul'")
+        self.n_fft = n_fft
+        self.hop_length = hop_length
+        self.win_length = win_length
+        self.istft_impl = istft_impl
+        self.mag_clamp = float(mag_clamp)
         self.out_proj = nn.Linear(dim, n_fft + 2)
         self.register_buffer("window", torch.hann_window(win_length), persistent=False)
+        self.matmul_istft = MatmulISTFT(n_fft, hop_length, win_length)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # x: (B, C, T) at 100 Hz -> pad 1 frame so center=True ISTFT yields exact T * hop samples.
@@ -200,8 +279,16 @@ class ISTFTHead(nn.Module):
             x_f32 = F.pad(x.float(), (0, 1), mode="replicate")
             proj = self.out_proj(x_f32.transpose(1, 2)).transpose(1, 2)
             log_mag, phase = proj.chunk(2, dim=1)
-            mag = torch.exp(log_mag).clamp(max=1e2)
-            spec = torch.complex(mag * torch.cos(phase), mag * torch.sin(phase))
+            mag = torch.exp(log_mag).clamp(max=self.mag_clamp)
+            real = mag * torch.cos(phase)
+            imag = mag * torch.sin(phase)
+            if self.istft_impl == "matmul":
+                return self.matmul_istft(
+                    real,
+                    imag,
+                    length=None if self.n_fft % 2 == 0 else target_len,
+                )
+            spec = torch.complex(real, imag)
             wav = torch.istft(
                 spec,
                 n_fft=self.n_fft,
@@ -244,7 +331,14 @@ class AudioDecoder(nn.Module):
             ]
         )
         self.final_norm = ChannelLayerNorm(dim)
-        self.head = ISTFTHead(dim, cfg.n_fft, cfg.hop_length, cfg.win_length)
+        self.head = ISTFTHead(
+            dim,
+            cfg.n_fft,
+            cfg.hop_length,
+            cfg.win_length,
+            istft_impl=cfg.decoder_istft_impl,
+            mag_clamp=cfg.decoder_mag_clamp,
+        )
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         x = self.in_norm(self.in_conv(z))
