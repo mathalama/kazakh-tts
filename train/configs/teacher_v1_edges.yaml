@@ -28,7 +28,7 @@ model:
 data:
   teacher_dir: teacher/full_edges
   alphabet_path: manifests/kazakhtts2/alphabet.json
-  autoencoder_checkpoint: runs/ae_25hz/checkpoints/latest.pt
+  autoencoder_checkpoint: runs/ae_25hz_phase/checkpoints/step_00110000.pt
   exclude_list:
     - reports/audit_kazakhtts2_train/exclude_snr18.txt
     - reports/truncated/exclude_letter_end.txt
