@@ -14,6 +14,7 @@ import torch
 from tqdm import tqdm
 
 from ktts.data.dataset import load_manifest
+from ktts.data.edges import add_edge_spaces, add_edge_spaces_text, pad_edges, pad_to_frame_size
 from ktts.data.prepare import Alphabet
 from ktts.paths import get_data_paths
 from ktts.training.train_aligner import load_aligner_from_checkpoint
@@ -72,6 +73,10 @@ def extract_teacher_dataset(
     *,
     data_root: Path | None = None,
     speaker_limits: dict[str, int] | None = None,
+    edges: bool = False,
+    pad_ms: float = 100.0,
+    fade_in_ms: float = 5.0,
+    fade_out_ms: float = 10.0,
     device: str | None = None,
     show_progress: bool = True,
 ) -> dict[str, Any]:
@@ -123,30 +128,50 @@ def extract_teacher_dataset(
 
             with out_mf.open("w", encoding="utf-8") as fh:
                 for rec in it:
-                    text = rec["text"]
-                    text_ids = alphabet.encode(text)
+                    raw_text = rec["text"]
+                    text_ids = alphabet.encode(raw_text)
                     if not text_ids:
                         skipped += 1
                         continue
+                    if edges:
+                        text = add_edge_spaces_text(raw_text)
+                        text_ids = add_edge_spaces(text_ids, alphabet)
+                    else:
+                        text = raw_text
 
                     audio_p = _resolve_audio(rec["audio_path"], data_root)
-                    wav, _ = sf.read(str(audio_p), dtype="float32", always_2d=False)
+                    wav, sr = sf.read(str(audio_p), dtype="float32", always_2d=False)
                     if wav.ndim > 1:
                         wav = wav.mean(axis=1)
-
-                    trunc_len = (len(wav) // frame_size) * frame_size
-                    if trunc_len < frame_size:
+                    if wav.size == 0:
                         skipped += 1
                         continue
-                    num_lat = trunc_len // frame_size
+
+                    if edges:
+                        wav_padded = pad_edges(
+                            wav,
+                            sr=sr,
+                            pad_ms=pad_ms,
+                            fade_in_ms=fade_in_ms,
+                            fade_out_ms=fade_out_ms,
+                            frame_size=frame_size,
+                        )
+                    else:
+                        wav_padded = pad_to_frame_size(wav, frame_size=frame_size)
+
+                    padded_len = len(wav_padded)
+                    if padded_len < frame_size:
+                        skipped += 1
+                        continue
+                    num_lat = padded_len // frame_size
                     num_mel = num_lat * frames_per_latent
                     if num_mel < len(text_ids):
                         skipped += 1
                         continue
 
-                    wav_t = torch.from_numpy(
-                        np.ascontiguousarray(wav[:trunc_len], dtype=np.float32)
-                    ).to(dev)
+                    wav_t = torch.from_numpy(np.ascontiguousarray(wav_padded, dtype=np.float32)).to(
+                        dev
+                    )
 
                     # Latents in float32, normalized by channel stats, saved as float16
                     mean, _ = encoder(wav_t.unsqueeze(0))
@@ -224,6 +249,13 @@ def extract_teacher_dataset(
         "one_frame_char_count": dur_one_count,
         "one_frame_char_fraction": round(dur_one_count / max(1, dur_all_count), 5),
     }
+    if edges:
+        meta["edges"] = {
+            "pad_ms": pad_ms,
+            "fade_in_ms": fade_in_ms,
+            "fade_out_ms": fade_out_ms,
+            "edge_spaces": True,
+        }
     (output_dir / "meta.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -268,6 +300,14 @@ def main() -> int:
         default=None,
         help="Optional train limits, e.g. 'F1=2000,other=500'.",
     )
+    parser.add_argument(
+        "--edges",
+        action="store_true",
+        help="Pad audio edges with fades and digital zeros, and add boundary space tokens.",
+    )
+    parser.add_argument("--pad-ms", type=float, default=100.0, help="Edge zero padding (ms).")
+    parser.add_argument("--fade-in-ms", type=float, default=5.0, help="Edge fade-in (ms).")
+    parser.add_argument("--fade-out-ms", type=float, default=10.0, help="Edge fade-out (ms).")
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
 
@@ -294,6 +334,10 @@ def main() -> int:
         output_dir=paths.teacher / args.name,
         data_root=paths.root,
         speaker_limits=_parse_speaker_limits(args.speaker_limits),
+        edges=args.edges,
+        pad_ms=args.pad_ms,
+        fade_in_ms=args.fade_in_ms,
+        fade_out_ms=args.fade_out_ms,
         device=args.device,
     )
     print(json.dumps(meta, ensure_ascii=False, indent=2))
