@@ -28,6 +28,9 @@ def main() -> int:
     )
     parser.add_argument("--device", default=None, help="Device override (e.g. cuda, cpu).")
     parser.add_argument("--max-steps", type=int, default=None, help="Override training.max_steps.")
+    parser.add_argument(
+        "--decay-steps", type=int, default=None, help="Override training.decay_steps."
+    )
     parser.add_argument("--batch-size", type=int, default=None, help="Override data.batch_size.")
     parser.add_argument(
         "--disc-start-step", type=int, default=None, help="Override loss.disc_start_step."
@@ -63,6 +66,8 @@ def main() -> int:
 
     if args.max_steps is not None:
         config["training"]["max_steps"] = args.max_steps
+    if args.decay_steps is not None:
+        config["training"]["decay_steps"] = args.decay_steps
     if args.batch_size is not None:
         config["data"]["batch_size"] = args.batch_size
     if args.disc_start_step is not None:
