@@ -19,6 +19,7 @@ from ktts.data.dataset import AudioSegmentDataset, load_manifest
 from ktts.models.autoencoder import AudioAutoencoder, AudioEncoder, AutoencoderConfig
 from ktts.models.discriminators import MultiDiscriminator
 from ktts.models.losses import (
+    APNetPhaseLoss,
     MultiResolutionMelLoss,
     feature_matching_loss,
     hinge_discriminator_loss,
@@ -27,6 +28,7 @@ from ktts.models.losses import (
 )
 from ktts.training.checkpoint import CheckpointManager
 from ktts.training.logging import ExperimentLogger
+from ktts.training.schedule import make_wsd_scheduler
 
 
 def load_yaml_config(path: Path) -> dict[str, Any]:
@@ -75,6 +77,40 @@ def make_warmup_cosine_scheduler(
         return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def build_ae_scheduler(
+    optimizer: torch.optim.Optimizer,
+    lr_schedule: str,
+    warmup_steps: int,
+    max_steps: int,
+    decay_steps: int = 0,
+    min_lr_ratio: float = 0.0,
+    start_step: int = 0,
+    base_lr: float | None = None,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Build cosine or WSD scheduler for autoencoder training."""
+    if lr_schedule == "cosine":
+        return make_warmup_cosine_scheduler(
+            optimizer, warmup_steps=warmup_steps, max_steps=max_steps, min_lr_ratio=min_lr_ratio
+        )
+    if lr_schedule == "wsd":
+        if base_lr is not None:
+            for pg in optimizer.param_groups:
+                pg["lr"] = base_lr
+                pg["initial_lr"] = base_lr
+        elif start_step > 0:
+            for pg in optimizer.param_groups:
+                pg.setdefault("initial_lr", pg["lr"])
+        return make_wsd_scheduler(
+            optimizer,
+            warmup_steps=warmup_steps,
+            max_steps=max_steps,
+            decay_steps=decay_steps,
+            min_lr_ratio=min_lr_ratio,
+            last_epoch=int(start_step) - 1,
+        )
+    raise ValueError(f"Unknown lr_schedule: {lr_schedule!r} (expected 'cosine' or 'wsd')")
 
 
 def _resolve_path(path_str: str | Path, data_root: Path | None) -> Path:
@@ -189,6 +225,11 @@ def train_step_autoencoder(
     mrd_weight: float = 0.1,
     complex_stft_weight: float | None = None,
     kl_weight: float = 1e-3,
+    phase_loss_fn: APNetPhaseLoss | None = None,
+    phase_ip_weight: float = 0.0,
+    phase_gd_weight: float = 0.0,
+    phase_iaf_weight: float = 0.0,
+    phase_start_step: int = 0,
     grad_clip_gen: float = 1000.0,
     grad_clip_disc: float = 10.0,
     use_bf16: bool = False,
@@ -200,13 +241,27 @@ def train_step_autoencoder(
     use_disc = step >= disc_start_step
     use_cstft = discriminator.complex_stft is not None
     cstft_w = mrd_weight if complex_stft_weight is None else float(complex_stft_weight)
+    use_phase = (
+        phase_loss_fn is not None
+        and step >= phase_start_step
+        and (phase_ip_weight > 0.0 or phase_gd_weight > 0.0 or phase_iaf_weight > 0.0)
+    )
 
     if freeze_encoder:
         autoencoder.encoder.requires_grad_(False)
 
     # Forward generator
+    pred_phase: torch.Tensor | None = None
     with torch.amp.autocast(device_type=device_type, dtype=torch.bfloat16, enabled=amp_enabled):
-        if freeze_encoder:
+        if use_phase:
+            if freeze_encoder:
+                with torch.no_grad():
+                    mean, logvar = autoencoder.encode(wav)
+            else:
+                mean, logvar = autoencoder.encode(wav)
+            z = autoencoder.reparameterize(mean, logvar)
+            recon, _, pred_phase = autoencoder.decode(z, return_spec=True)
+        elif freeze_encoder:
             with torch.no_grad():
                 mean, logvar = autoencoder.encode(wav)
             z = autoencoder.reparameterize(mean, logvar)
@@ -293,6 +348,21 @@ def train_step_autoencoder(
     else:
         loss_g = mel_weight * mel_loss + kl_weight * kl_loss
 
+    loss_phase_ip_val = 0.0
+    loss_phase_gd_val = 0.0
+    loss_phase_iaf_val = 0.0
+    if use_phase and phase_loss_fn is not None and pred_phase is not None:
+        loss_phase_ip, loss_phase_gd, loss_phase_iaf = phase_loss_fn(pred_phase, wav)
+        loss_g = (
+            loss_g
+            + phase_ip_weight * loss_phase_ip
+            + phase_gd_weight * loss_phase_gd
+            + phase_iaf_weight * loss_phase_iaf
+        )
+        loss_phase_ip_val = float(loss_phase_ip.item())
+        loss_phase_gd_val = float(loss_phase_gd.item())
+        loss_phase_iaf_val = float(loss_phase_iaf.item())
+
     loss_g.backward()
     grad_norm_g = float(
         torch.nn.utils.clip_grad_norm_(autoencoder.parameters(), grad_clip_gen).item()
@@ -303,6 +373,9 @@ def train_step_autoencoder(
         "loss_g_total": float(loss_g.item()),
         "loss_mel": float(mel_loss.item()),
         "loss_kl": float(kl_loss.item()),
+        "loss_phase_ip": loss_phase_ip_val,
+        "loss_phase_gd": loss_phase_gd_val,
+        "loss_phase_iaf": loss_phase_iaf_val,
         "loss_gan_mpd": loss_gan_mpd_val,
         "loss_gan_mrd": loss_gan_mrd_val,
         "loss_gan_cstft": loss_gan_cstft_val,
@@ -684,12 +757,20 @@ def train_autoencoder(
         f_min=model_cfg.f_min,
         f_max=model_cfg.f_max,
     ).to(device)
+    phase_loss_fn = APNetPhaseLoss(
+        n_fft=model_cfg.n_fft,
+        hop_length=model_cfg.hop_length,
+        win_length=model_cfg.win_length,
+    ).to(device)
 
     lr = float(train_cfg.get("lr", 2e-4))
     betas = tuple(float(b) for b in train_cfg.get("betas", [0.8, 0.9]))
     weight_decay = float(train_cfg.get("weight_decay", 0.01))
     max_steps = int(train_cfg.get("max_steps", 300000))
     warmup_steps = int(train_cfg.get("warmup_steps", 1000))
+    lr_schedule = str(train_cfg.get("lr_schedule", "cosine"))
+    default_decay = int(round(0.1 * max_steps)) if lr_schedule == "wsd" else 0
+    decay_steps = int(train_cfg.get("decay_steps", default_decay))
     min_lr_ratio = float(train_cfg.get("min_lr_ratio", 0.0))
 
     opt_g = torch.optim.AdamW(
@@ -698,8 +779,16 @@ def train_autoencoder(
     opt_d = torch.optim.AdamW(
         discriminator.parameters(), lr=lr, betas=betas, weight_decay=weight_decay
     )
-    sched_g = make_warmup_cosine_scheduler(opt_g, warmup_steps, max_steps, min_lr_ratio)
-    sched_d = make_warmup_cosine_scheduler(opt_d, warmup_steps, max_steps, min_lr_ratio)
+    sched_g = (
+        build_ae_scheduler(opt_g, "cosine", warmup_steps, max_steps, min_lr_ratio=min_lr_ratio)
+        if lr_schedule == "cosine"
+        else None
+    )
+    sched_d = (
+        build_ae_scheduler(opt_d, "cosine", warmup_steps, max_steps, min_lr_ratio=min_lr_ratio)
+        if lr_schedule == "cosine"
+        else None
+    )
 
     run_dir.mkdir(parents=True, exist_ok=True)
     ckpt_mgr = CheckpointManager(
@@ -737,6 +826,29 @@ def train_autoencoder(
         )
         print(f"Initialized from {init_from} at step {start_step}", flush=True)
 
+    if lr_schedule != "cosine":
+        sched_g = build_ae_scheduler(
+            opt_g,
+            lr_schedule=lr_schedule,
+            warmup_steps=warmup_steps,
+            max_steps=max_steps,
+            decay_steps=decay_steps,
+            min_lr_ratio=min_lr_ratio,
+            start_step=start_step,
+            base_lr=lr,
+        )
+        sched_d = build_ae_scheduler(
+            opt_d,
+            lr_schedule=lr_schedule,
+            warmup_steps=warmup_steps,
+            max_steps=max_steps,
+            decay_steps=decay_steps,
+            min_lr_ratio=min_lr_ratio,
+            start_step=start_step,
+            base_lr=lr,
+        )
+    assert sched_g is not None and sched_d is not None
+
     raw_freeze = train_cfg.get("freeze_encoder", None)
     if raw_freeze is None and init_from is not None:
         freeze_encoder = bool(loaded_extra.get("encoder_frozen", False))
@@ -770,6 +882,11 @@ def train_autoencoder(
     mrd_weight = float(loss_cfg.get("mrd_weight", 0.1))
     complex_stft_weight = float(loss_cfg.get("complex_stft_weight", mrd_weight))
     kl_weight = float(loss_cfg.get("kl_weight", 1e-3))
+    phase_ip_weight = float(loss_cfg.get("phase_ip_weight", 0.0))
+    phase_gd_weight = float(loss_cfg.get("phase_gd_weight", 0.0))
+    phase_iaf_weight = float(loss_cfg.get("phase_iaf_weight", 0.0))
+    phase_start_step = int(loss_cfg.get("phase_start_step", 0))
+    has_phase_loss = phase_ip_weight > 0.0 or phase_gd_weight > 0.0 or phase_iaf_weight > 0.0
     grad_clip_gen = float(train_cfg.get("grad_clip_gen", 1000.0))
     grad_clip_disc = float(train_cfg.get("grad_clip_disc", 10.0))
 
@@ -835,6 +952,11 @@ def train_autoencoder(
                 mrd_weight=mrd_weight,
                 complex_stft_weight=complex_stft_weight,
                 kl_weight=kl_weight,
+                phase_loss_fn=phase_loss_fn,
+                phase_ip_weight=phase_ip_weight,
+                phase_gd_weight=phase_gd_weight,
+                phase_iaf_weight=phase_iaf_weight,
+                phase_start_step=phase_start_step,
                 grad_clip_gen=grad_clip_gen,
                 grad_clip_disc=grad_clip_disc,
                 use_bf16=use_bf16,
@@ -866,10 +988,25 @@ def train_autoencoder(
                     "peak_vram_mb": peak_vram_mb,
                 }
                 logger.log_scalars(log_payload, step=step, prefix="train")
+                phase_str = ""
+                if has_phase_loss:
+                    ph_w_sum = (
+                        phase_ip_weight * metrics["loss_phase_ip"]
+                        + phase_gd_weight * metrics["loss_phase_gd"]
+                        + phase_iaf_weight * metrics["loss_phase_iaf"]
+                    )
+                    mel_term = max(1e-8, mel_weight * metrics["loss_mel"])
+                    phase_str = (
+                        f" ip={metrics['loss_phase_ip']:.3f}"
+                        f" gd={metrics['loss_phase_gd']:.3f}"
+                        f" iaf={metrics['loss_phase_iaf']:.3f}"
+                        f" ph/mel={100.0 * ph_w_sum / mel_term:.1f}%"
+                    )
                 print(
                     f"[step {step:>6d}/{max_steps}] "
                     f"g={metrics['loss_g_total']:.3f} mel={metrics['loss_mel']:.3f} "
-                    f"kl={metrics['loss_kl']:.3f} d={metrics['loss_d_total']:.3f} "
+                    f"kl={metrics['loss_kl']:.3f} d={metrics['loss_d_total']:.3f}"
+                    f"{phase_str} "
                     f"lr={log_payload['lr_g']:.2e} "
                     f"sps={steps_per_sec:.2f} vram={peak_vram_mb:.0f}MB",
                     flush=True,
