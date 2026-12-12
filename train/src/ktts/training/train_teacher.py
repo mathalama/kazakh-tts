@@ -12,15 +12,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 import torch
 from torch.utils.data import DataLoader
 
-from ktts.data.prepare import Alphabet
+from ktts.data.edges import add_left_edge_space, pad_left_edge, trim_edge_audio
+from ktts.data.prepare import Alphabet, resample_audio
 from ktts.data.teacher_data import (
     BucketBatchSampler,
     TeacherDataset,
     collate_teacher_batch,
-    load_exclude_list,
+    load_exclude_lists,
+    text_to_ids,
 )
 from ktts.models.autoencoder import AudioAutoencoder
 from ktts.models.teacher import TeacherConfig, TeacherModel
@@ -165,6 +168,7 @@ def save_teacher_checkpoint(
     is_best: bool = False,
     latent_stats_path: str | None = None,
     speakers: list[str] | None = None,
+    edges: dict[str, Any] | None = None,
     sampler_epoch: int | None = None,
     batch_in_epoch: int | None = None,
 ) -> Path:
@@ -176,6 +180,8 @@ def save_teacher_checkpoint(
         extra["latent_stats_path"] = latent_stats_path
     if speakers is not None:
         extra["speakers"] = list(speakers)
+    if edges is not None:
+        extra["edges"] = dict(edges)
     if sampler_epoch is not None:
         extra["sampler_epoch"] = int(sampler_epoch)
     if batch_in_epoch is not None:
@@ -288,6 +294,64 @@ def train_step_teacher(
 
 
 @torch.inference_mode()
+def encode_prompt_context(
+    prompt_wav_path: Path,
+    prompt_text: str,
+    alphabet: Alphabet,
+    autoencoder: AudioAutoencoder,
+    aligner: torch.nn.Module,
+    mel_extractor: torch.nn.Module,
+    ch_mean: torch.Tensor,
+    ch_std: torch.Tensor,
+    device: torch.device | str,
+    *,
+    edges: dict[str, Any] | None = None,
+) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+    """Encode prompt wav into normalized latents and 100 Hz durations.
+
+    With `edges`, pad/fade only the left side and add a leading space only; the right edge is
+    truncated to a multiple of frame_size with no fade-out, no trailing zeros, and no trailing
+    space so prompt + target form one continuous utterance.
+    """
+    dev = torch.device(device)
+    wav, sr = sf.read(str(prompt_wav_path), dtype="float32", always_2d=False)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    target_sr = autoencoder.cfg.sample_rate
+    if sr != target_sr:
+        wav = resample_audio(wav, sr, target_sr)
+
+    frame_size = autoencoder.frame_size  # 960
+    if edges:
+        wav = pad_left_edge(
+            wav,
+            sr=target_sr,
+            pad_ms=float(edges.get("pad_ms", 100.0)),
+            fade_in_ms=float(edges.get("fade_in_ms", 5.0)),
+            frame_size=frame_size,
+        )
+        if len(wav) < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
+        prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=False)
+        if edges.get("edge_spaces", False):
+            prompt_ids = add_left_edge_space(prompt_ids, alphabet)
+    else:
+        trunc_len = (len(wav) // frame_size) * frame_size
+        if trunc_len < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
+        wav = wav[:trunc_len]
+        prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=False)
+
+    wav_t = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).to(dev)
+    mean, _ = autoencoder.encode(wav_t.unsqueeze(0))
+    z_norm = ((mean.float() - ch_mean) / ch_std).squeeze(0).transpose(0, 1)  # (T_p, C)
+    mel = mel_extractor(wav_t.unsqueeze(0))
+    p_ids_t = torch.tensor(prompt_ids, dtype=torch.long, device=dev)
+    p_durs = aligner.durations(p_ids_t, mel.squeeze(0))
+    return prompt_ids, p_durs, z_norm
+
+
+@torch.inference_mode()
 def synthesize_from_ids(
     teacher: TeacherModel,
     target_ids: list[int],
@@ -308,6 +372,8 @@ def synthesize_from_ids(
     seed: int | None = None,
     device: torch.device | str = "cpu",
     sep_id: int | None = None,
+    trim_edge_spaces: bool = False,
+    keep_edge_ms: float = 50.0,
 ) -> tuple[torch.Tensor, float, float]:
     """Synthesize waveform from token IDs with optional prompt context.
 
@@ -321,9 +387,12 @@ def synthesize_from_ids(
 
     t_lat0 = time.perf_counter()
     if prompt_ids is not None and prompt_durations is not None and prompt_latents is not None:
-        # Separate prompt and target words, as in running text
-        if sep_id is not None and prompt_ids and prompt_ids[-1] != sep_id:
-            target_ids = [sep_id, *target_ids]
+        # Separate prompt and target with a single space token (no consecutive spaces)
+        if sep_id is not None:
+            if target_ids and target_ids[0] == sep_id:
+                target_ids = target_ids[1:]
+            if prompt_ids and prompt_ids[-1] != sep_id:
+                target_ids = [sep_id, *target_ids]
         full_ids = prompt_ids + target_ids
         ids_t = torch.tensor(full_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(full_ids)], dtype=torch.long, device=dev)
@@ -353,6 +422,8 @@ def synthesize_from_ids(
         )
         # Slice only the newly generated target portion
         z_target = z_full[:, prompt_latents.shape[0] :, :]
+        lead_frames = int(pred_durs[0, len(prompt_ids)].item())
+        trail_frames = int(pred_durs[0, -1].item())
     else:
         ids_t = torch.tensor(target_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(target_ids)], dtype=torch.long, device=dev)
@@ -370,6 +441,8 @@ def synthesize_from_ids(
             cfg_t_max=cfg_t_max,
             generator=gen,
         )
+        lead_frames = int(pred_durs[0, 0].item())
+        trail_frames = int(pred_durs[0, -1].item())
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     latent_sec = time.perf_counter() - t_lat0
@@ -378,6 +451,16 @@ def synthesize_from_ids(
     # Denormalize: (1, T_z, C) -> (1, C, T_z)
     z_denorm = z_target.float().transpose(1, 2) * ch_std.to(dev) + ch_mean.to(dev)
     wav = autoencoder.decode(z_denorm).squeeze(0).float().cpu()
+    if trim_edge_spaces and len(target_ids) >= 2:
+        hop_length = autoencoder.frame_size // teacher.cfg.frames_per_latent
+        wav = trim_edge_audio(
+            wav,
+            lead_frames=lead_frames,
+            trail_frames=trail_frames,
+            sr=autoencoder.cfg.sample_rate,
+            hop_length=hop_length,
+            keep_edge_ms=keep_edge_ms,
+        )
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     decode_sec = time.perf_counter() - t_dec0
@@ -555,11 +638,10 @@ def train_teacher(
     )
     alphabet = Alphabet.load(alphabet_path)
 
-    exclude_ids: set[str] | None = None
-    exclude_list_str = data_cfg.get("exclude_list")
-    if exclude_list_str:
-        exclude_path = _resolve_path(exclude_list_str, data_root)
-        exclude_ids = load_exclude_list(exclude_path)
+    exclude_ids = load_exclude_lists(data_cfg.get("exclude_list"), data_root=data_root)
+    edges_meta: dict[str, Any] | None = (
+        dict(meta["edges"]) if isinstance(meta.get("edges"), dict) else None
+    )
 
     max_lat_frames = data_cfg.get("max_latent_frames")
     max_lat_int = int(max_lat_frames) if max_lat_frames is not None else None
@@ -889,6 +971,7 @@ def train_teacher(
                         if latent_stats_path_str
                         else None,
                         speakers=speakers,
+                        edges=edges_meta,
                         sampler_epoch=sampler_epoch,
                         batch_in_epoch=batch_in_epoch,
                     )
@@ -904,6 +987,7 @@ def train_teacher(
                     is_best=False,
                     latent_stats_path=str(latent_stats_path_str) if latent_stats_path_str else None,
                     speakers=speakers,
+                    edges=edges_meta,
                     sampler_epoch=sampler_epoch,
                     batch_in_epoch=batch_in_epoch,
                 )

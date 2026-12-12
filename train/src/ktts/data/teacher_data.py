@@ -14,11 +14,12 @@ import torch
 from torch.utils.data import Dataset, Sampler
 
 from ktts.data.dataset import load_manifest
+from ktts.data.edges import add_edge_spaces
 from ktts.data.prepare import Alphabet
 from ktts.data.text import normalize_text
 
 
-def text_to_ids(text: str, alphabet: Alphabet) -> list[int]:
+def text_to_ids(text: str, alphabet: Alphabet, edge_spaces: bool = False) -> list[int]:
     """Normalize raw text and encode to token IDs; raise ValueError if rejected."""
     norm, reason = normalize_text(text)
     if norm is None:
@@ -26,6 +27,8 @@ def text_to_ids(text: str, alphabet: Alphabet) -> list[int]:
     ids = alphabet.encode(norm)
     if not ids:
         raise ValueError(f"Normalized text produced empty token sequence: {text!r}")
+    if edge_spaces:
+        ids = add_edge_spaces(ids, alphabet)
     return ids
 
 
@@ -36,6 +39,22 @@ def load_exclude_list(path: Path) -> set[str]:
         line = raw.strip()
         if line and not line.startswith("#"):
             excluded.add(line)
+    return excluded
+
+
+def load_exclude_lists(
+    exclude_cfg: str | Path | list[str | Path] | tuple[str | Path, ...] | None,
+    data_root: Path | None = None,
+) -> set[str] | None:
+    """Load utterance IDs from a single exclude file or a union of multiple files."""
+    if not exclude_cfg:
+        return None
+    paths = [exclude_cfg] if isinstance(exclude_cfg, (str, Path)) else list(exclude_cfg)
+    excluded: set[str] = set()
+    for item in paths:
+        if not item:
+            continue
+        excluded.update(load_exclude_list(_resolve_path(item, data_root)))
     return excluded
 
 

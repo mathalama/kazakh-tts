@@ -1,0 +1,65 @@
+model:
+  vocab_size: 56
+  latent_dim: 64
+  frames_per_latent: 4
+  text_dim: 512
+  text_layers: 6
+  text_heads: 8
+  text_ffn_mult: 4
+  dit_dim: 512
+  dit_layers: 16
+  dit_heads: 8
+  dit_ffn_mult: 4
+  conv_pos_kernel: 31
+  conv_pos_layers: 2
+  dur_dim: 256
+  dur_layers: 4
+  dur_heads: 4
+  dur_ffn_mult: 4
+  mask_min_ratio: 0.7
+  mask_max_ratio: 1.0
+  p_uncond_ctx: 0.3
+  p_uncond_all: 0.2
+  p_speaker_drop: 0.2
+  t_sampling: logit_normal  # logit_normal or uniform
+  t_mean: 0.0
+  t_std: 1.0
+
+data:
+  teacher_dir: teacher/full_edges
+  alphabet_path: manifests/kazakhtts2/alphabet.json
+  autoencoder_checkpoint: runs/ae_25hz_phase/checkpoints/step_00110000.pt
+  exclude_list:
+    - reports/audit_kazakhtts2_train/exclude_snr18.txt
+    - reports/truncated/exclude_letter_end.txt
+    - reports/truncated/exclude_loud_end_10.txt
+  speaker_weights:
+    F1: 2.0
+    F2: 0.5
+  max_frames_per_batch: 4000
+  max_latent_frames: 500
+  num_workers: 4
+
+loss:
+  dur_weight: 1.0
+  aux_weight: 0.1
+  aux_off_step: 100000
+
+training:
+  seed: 42
+  max_steps: 300000
+  warmup_steps: 2000
+  lr_schedule: wsd
+  decay_steps: 30000
+  lr: 1.0e-4
+  betas: [0.9, 0.95]
+  weight_decay: 0.01
+  grad_clip: 1.0
+  ema_decay: 0.9999
+  bf16: true
+  log_interval: 50
+  val_interval: 2000
+  checkpoint_interval: 5000
+  keep_last_checkpoints: 3
+  val_sample_steps: 32
+  val_cfg_scale: 2.0
