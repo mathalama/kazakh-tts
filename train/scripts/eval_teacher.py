@@ -14,6 +14,7 @@ import torch
 from tqdm import tqdm
 
 from ktts.data.dataset import load_manifest
+from ktts.data.edges import pad_edges
 from ktts.data.prepare import Alphabet, resample_audio
 from ktts.data.teacher_data import text_to_ids
 from ktts.eval.audio_metrics import pause_noise_file
@@ -93,6 +94,7 @@ def _encode_prompt(
     ch_mean: torch.Tensor,
     ch_std: torch.Tensor,
     device: torch.device,
+    edges: dict[str, Any] | None = None,
 ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
     sr = autoencoder.cfg.sample_rate
     frame_size = autoencoder.frame_size
@@ -101,13 +103,26 @@ def _encode_prompt(
         p_wav = p_wav.mean(axis=1)
     if p_sr != sr:
         p_wav = resample_audio(p_wav, p_sr, sr)
-    trunc = (len(p_wav) // frame_size) * frame_size
-    if trunc < frame_size:
-        raise ValueError(f"Prompt audio too short ({len(p_wav)} samples < {frame_size})")
-    p_wav_t = torch.from_numpy(np.ascontiguousarray(p_wav[:trunc], dtype=np.float32)).to(device)
+    if edges:
+        p_wav = pad_edges(
+            p_wav,
+            sr=sr,
+            pad_ms=float(edges.get("pad_ms", 100.0)),
+            fade_in_ms=float(edges.get("fade_in_ms", 5.0)),
+            fade_out_ms=float(edges.get("fade_out_ms", 10.0)),
+            frame_size=frame_size,
+        )
+        edge_spaces = bool(edges.get("edge_spaces", False))
+    else:
+        trunc = (len(p_wav) // frame_size) * frame_size
+        if trunc < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(p_wav)} samples < {frame_size})")
+        p_wav = p_wav[:trunc]
+        edge_spaces = False
+    p_wav_t = torch.from_numpy(np.ascontiguousarray(p_wav, dtype=np.float32)).to(device)
     p_mean, _ = autoencoder.encode(p_wav_t.unsqueeze(0))
     p_lat = ((p_mean.float() - ch_mean) / ch_std).squeeze(0).transpose(0, 1)
-    p_ids = text_to_ids(prompt_text, alphabet)
+    p_ids = text_to_ids(prompt_text, alphabet, edge_spaces=edge_spaces)
     p_mel = mel_extractor(p_wav_t.unsqueeze(0))
     p_durs = aligner.durations(
         torch.tensor(p_ids, dtype=torch.long, device=device), p_mel.squeeze(0)
@@ -174,6 +189,12 @@ def main() -> int:
     parser.add_argument("--noise-temp", type=float, default=1.0, help="Initial noise temperature.")
     parser.add_argument("--cfg-t-min", type=float, default=0.0, help="Min t for CFG.")
     parser.add_argument("--cfg-t-max", type=float, default=1.0, help="Max t for CFG.")
+    parser.add_argument(
+        "--keep-edge-ms",
+        type=float,
+        default=50.0,
+        help="Edge silence to keep on each side when trimming boundary space frames (ms).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
     parser.add_argument("--out-dir", type=Path, default=None)
@@ -199,6 +220,8 @@ def main() -> int:
 
     teacher_path = args.teacher.expanduser().resolve()
     teacher, t_step, extra = load_teacher_from_checkpoint(teacher_path, device=dev, use_ema=True)
+    edges = extra.get("edges") if isinstance(extra.get("edges"), dict) else None
+    edge_spaces = bool(edges and edges.get("edge_spaces", False))
     speaker_id = resolve_speaker_id(args.speaker, extra.get("speakers"))
     aligner = None
     mel_extractor = None
@@ -301,6 +324,8 @@ def main() -> int:
         "cfg_t_min": args.cfg_t_min,
         "cfg_t_max": args.cfg_t_max,
         "device": dev,
+        "trim_edge_spaces": edge_spaces,
+        "keep_edge_ms": args.keep_edge_ms,
     }
 
     with torch.inference_mode():
@@ -317,12 +342,13 @@ def main() -> int:
                 ch_mean,
                 ch_std,
                 dev,
+                edges=edges,
             )
 
         for i, (item_id, text, orig_p, prompt_p, prompt_txt) in enumerate(
             tqdm(eval_entries, desc="Synthesizing")
         ):
-            target_ids = text_to_ids(text, alphabet)
+            target_ids = text_to_ids(text, alphabet, edge_spaces=edge_spaces)
             item_ids.append(item_id)
             references.append(text)
             if orig_p is not None:
@@ -346,6 +372,7 @@ def main() -> int:
                         ch_mean,
                         ch_std,
                         dev,
+                        edges=edges,
                     )
                 wav_p, t_lat_p, t_dec_p = synthesize_from_ids(
                     teacher,

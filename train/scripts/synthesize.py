@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import soundfile as sf
 import torch
 
+from ktts.data.edges import pad_edges
 from ktts.data.prepare import Alphabet, resample_audio
 from ktts.data.teacher_data import text_to_ids
 from ktts.paths import get_data_paths
@@ -32,8 +34,9 @@ def _load_prompt_context(
     ch_mean: torch.Tensor,
     ch_std: torch.Tensor,
     device: torch.device,
+    edges: dict[str, Any] | None = None,
 ) -> tuple[list[int], torch.Tensor, torch.Tensor]:
-    """Encode prompt wav (truncated to frame_size=960) into normalized latents and durations."""
+    """Encode prompt wav into normalized latents and durations."""
     wav, sr = sf.read(str(prompt_wav_path), dtype="float32", always_2d=False)
     if wav.ndim > 1:
         wav = wav.mean(axis=1)
@@ -42,12 +45,24 @@ def _load_prompt_context(
         wav = resample_audio(wav, sr, target_sr)
 
     frame_size = autoencoder.frame_size  # 960
-    trunc_len = (len(wav) // frame_size) * frame_size
-    if trunc_len < frame_size:
-        raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
-    wav = wav[:trunc_len]
+    if edges:
+        wav = pad_edges(
+            wav,
+            sr=target_sr,
+            pad_ms=float(edges.get("pad_ms", 100.0)),
+            fade_in_ms=float(edges.get("fade_in_ms", 5.0)),
+            fade_out_ms=float(edges.get("fade_out_ms", 10.0)),
+            frame_size=frame_size,
+        )
+        edge_spaces = bool(edges.get("edge_spaces", False))
+    else:
+        trunc_len = (len(wav) // frame_size) * frame_size
+        if trunc_len < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
+        wav = wav[:trunc_len]
+        edge_spaces = False
 
-    prompt_ids = text_to_ids(prompt_text, alphabet)
+    prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=edge_spaces)
     wav_t = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).to(device)
     with torch.inference_mode():
         mean, _ = autoencoder.encode(wav_t.unsqueeze(0))
@@ -93,6 +108,12 @@ def main() -> int:
     parser.add_argument("--noise-temp", type=float, default=1.0, help="Initial noise temperature.")
     parser.add_argument("--cfg-t-min", type=float, default=0.0, help="Min t for CFG.")
     parser.add_argument("--cfg-t-max", type=float, default=1.0, help="Max t for CFG.")
+    parser.add_argument(
+        "--keep-edge-ms",
+        type=float,
+        default=50.0,
+        help="Edge silence to keep on each side when trimming boundary space frames (ms).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
@@ -128,7 +149,9 @@ def main() -> int:
         torch.tensor(stats["std"], dtype=torch.float32, device=dev).clamp(min=1e-8).view(1, -1, 1)
     )
 
-    target_ids = text_to_ids(args.text, alphabet)
+    edges = extra.get("edges") if isinstance(extra.get("edges"), dict) else None
+    edge_spaces = bool(edges and edges.get("edge_spaces", False))
+    target_ids = text_to_ids(args.text, alphabet, edge_spaces=edge_spaces)
     speaker_id = resolve_speaker_id(args.speaker, extra.get("speakers"))
 
     prompt_ids: list[int] | None = None
@@ -148,6 +171,7 @@ def main() -> int:
             ch_mean=ch_mean,
             ch_std=ch_std,
             device=dev,
+            edges=edges,
         )
 
     wav, latent_sec, decode_sec = synthesize_from_ids(
@@ -169,6 +193,8 @@ def main() -> int:
         seed=args.seed,
         device=dev,
         sep_id=alphabet.char_to_id.get(" "),
+        trim_edge_spaces=edge_spaces,
+        keep_edge_ms=args.keep_edge_ms,
     )
 
     out_path = args.out.expanduser().resolve()

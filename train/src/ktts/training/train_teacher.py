@@ -15,12 +15,13 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from ktts.data.edges import trim_edge_audio
 from ktts.data.prepare import Alphabet
 from ktts.data.teacher_data import (
     BucketBatchSampler,
     TeacherDataset,
     collate_teacher_batch,
-    load_exclude_list,
+    load_exclude_lists,
 )
 from ktts.models.autoencoder import AudioAutoencoder
 from ktts.models.teacher import TeacherConfig, TeacherModel
@@ -165,6 +166,7 @@ def save_teacher_checkpoint(
     is_best: bool = False,
     latent_stats_path: str | None = None,
     speakers: list[str] | None = None,
+    edges: dict[str, Any] | None = None,
     sampler_epoch: int | None = None,
     batch_in_epoch: int | None = None,
 ) -> Path:
@@ -176,6 +178,8 @@ def save_teacher_checkpoint(
         extra["latent_stats_path"] = latent_stats_path
     if speakers is not None:
         extra["speakers"] = list(speakers)
+    if edges is not None:
+        extra["edges"] = dict(edges)
     if sampler_epoch is not None:
         extra["sampler_epoch"] = int(sampler_epoch)
     if batch_in_epoch is not None:
@@ -308,6 +312,8 @@ def synthesize_from_ids(
     seed: int | None = None,
     device: torch.device | str = "cpu",
     sep_id: int | None = None,
+    trim_edge_spaces: bool = False,
+    keep_edge_ms: float = 50.0,
 ) -> tuple[torch.Tensor, float, float]:
     """Synthesize waveform from token IDs with optional prompt context.
 
@@ -353,6 +359,8 @@ def synthesize_from_ids(
         )
         # Slice only the newly generated target portion
         z_target = z_full[:, prompt_latents.shape[0] :, :]
+        lead_frames = int(pred_durs[0, len(prompt_ids)].item())
+        trail_frames = int(pred_durs[0, -1].item())
     else:
         ids_t = torch.tensor(target_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(target_ids)], dtype=torch.long, device=dev)
@@ -370,6 +378,8 @@ def synthesize_from_ids(
             cfg_t_max=cfg_t_max,
             generator=gen,
         )
+        lead_frames = int(pred_durs[0, 0].item())
+        trail_frames = int(pred_durs[0, -1].item())
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     latent_sec = time.perf_counter() - t_lat0
@@ -378,6 +388,16 @@ def synthesize_from_ids(
     # Denormalize: (1, T_z, C) -> (1, C, T_z)
     z_denorm = z_target.float().transpose(1, 2) * ch_std.to(dev) + ch_mean.to(dev)
     wav = autoencoder.decode(z_denorm).squeeze(0).float().cpu()
+    if trim_edge_spaces and len(target_ids) >= 2:
+        hop_length = autoencoder.frame_size // teacher.cfg.frames_per_latent
+        wav = trim_edge_audio(
+            wav,
+            lead_frames=lead_frames,
+            trail_frames=trail_frames,
+            sr=autoencoder.cfg.sample_rate,
+            hop_length=hop_length,
+            keep_edge_ms=keep_edge_ms,
+        )
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
     decode_sec = time.perf_counter() - t_dec0
@@ -555,11 +575,10 @@ def train_teacher(
     )
     alphabet = Alphabet.load(alphabet_path)
 
-    exclude_ids: set[str] | None = None
-    exclude_list_str = data_cfg.get("exclude_list")
-    if exclude_list_str:
-        exclude_path = _resolve_path(exclude_list_str, data_root)
-        exclude_ids = load_exclude_list(exclude_path)
+    exclude_ids = load_exclude_lists(data_cfg.get("exclude_list"), data_root=data_root)
+    edges_meta: dict[str, Any] | None = (
+        dict(meta["edges"]) if isinstance(meta.get("edges"), dict) else None
+    )
 
     max_lat_frames = data_cfg.get("max_latent_frames")
     max_lat_int = int(max_lat_frames) if max_lat_frames is not None else None
@@ -889,6 +908,7 @@ def train_teacher(
                         if latent_stats_path_str
                         else None,
                         speakers=speakers,
+                        edges=edges_meta,
                         sampler_epoch=sampler_epoch,
                         batch_in_epoch=batch_in_epoch,
                     )
@@ -904,6 +924,7 @@ def train_teacher(
                     is_best=False,
                     latent_stats_path=str(latent_stats_path_str) if latent_stats_path_str else None,
                     speakers=speakers,
+                    edges=edges_meta,
                     sampler_epoch=sampler_epoch,
                     batch_in_epoch=batch_in_epoch,
                 )
