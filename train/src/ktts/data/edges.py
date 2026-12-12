@@ -89,20 +89,48 @@ def add_edge_spaces_text(text: str) -> str:
 def trim_edge_audio(
     wav: torch.Tensor,
     lead_frames: int,
-    trail_frames: int,
+    trail_frames: int = 0,
     *,
     sr: int = 24000,
     hop_length: int = 240,
     keep_edge_ms: float = 50.0,
+    right_silence_db: float = 40.0,
 ) -> torch.Tensor:
-    """Trim leading/trailing edge-space frames while keeping keep_edge_ms on each side."""
+    """Trim leading edge-space frames and trailing silence by energy, keeping keep_edge_ms."""
     keep_samples = max(0, int(round(sr * keep_edge_ms / 1000.0)))
-    trim_left = max(0, int(lead_frames) * hop_length - keep_samples)
-    trim_right = max(0, int(trail_frames) * hop_length - keep_samples)
     total = int(wav.shape[-1])
-    if trim_left == 0 and trim_right == 0:
+    if total == 0:
         return wav
-    if trim_left + trim_right >= total:
+
+    trim_left = max(0, int(lead_frames) * hop_length - keep_samples)
+    if trim_left >= total:
         return wav
-    end = total - trim_right if trim_right > 0 else total
-    return wav[..., trim_left:end]
+    out = wav[..., trim_left:]
+
+    # Trim right edge by frame energy (trailing silence is absorbed by '.' rather than trail space)
+    x_np = out.detach().float().cpu().numpy()
+    if x_np.ndim > 1:
+        x_np = x_np.mean(axis=tuple(range(x_np.ndim - 1)))
+    n = x_np.size
+    frame_len = max(1, int(round(sr * 0.020)))
+    hop_len = max(1, int(round(sr * 0.010)))
+
+    if n >= frame_len:
+        sq = np.square(x_np.astype(np.float64))
+        csum = np.concatenate(([0.0], np.cumsum(sq)))
+        starts = np.arange(0, n - frame_len + 1, hop_len, dtype=np.int64)
+        rms = np.sqrt(np.maximum((csum[starts + frame_len] - csum[starts]) / frame_len, 0.0))
+        ref_rms = float(np.percentile(rms, 90))
+        if ref_rms > 1e-6:
+            thresh = ref_rms * (10.0 ** (-float(right_silence_db) / 20.0))
+            active = np.flatnonzero(rms >= thresh)
+            if active.size > 0:
+                speech_end = int(starts[active[-1]]) + frame_len
+                keep_end = min(n, speech_end + keep_samples)
+                return out[..., :keep_end]
+
+    # Fallback for very short or completely silent waveforms
+    trim_right = max(0, int(trail_frames) * hop_length - keep_samples)
+    if trim_right > 0 and trim_right < n:
+        return out[..., : n - trim_right]
+    return out

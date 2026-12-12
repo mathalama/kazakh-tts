@@ -124,16 +124,25 @@ def test_add_edge_spaces_idempotent_and_text_to_ids() -> None:
 def test_trim_edge_audio_and_synthesis_keeps_keep_edge_ms() -> None:
     sr = 24000
     hop = 240  # 10 ms per 100 Hz frame
-    # Total 100 frames = 24000 samples (1000 ms)
-    wav = torch.arange(24000, dtype=torch.float32)
-    # Lead space = 12 frames (120 ms), trail space = 15 frames (150 ms), keep 50 ms each side
-    trimmed = trim_edge_audio(
-        wav, lead_frames=12, trail_frames=15, sr=sr, hop_length=hop, keep_edge_ms=50.0
+    # 120 ms lead silence + 500 ms speech (0.5 amplitude) + 250 ms trailing silence
+    lead_n = 12 * hop  # 2880
+    speech_n = 50 * hop  # 12000
+    trail_n = 25 * hop  # 6000
+    wav = torch.cat(
+        [
+            torch.zeros(lead_n, dtype=torch.float32),
+            torch.full((speech_n,), 0.5, dtype=torch.float32),
+            torch.zeros(trail_n, dtype=torch.float32),
+        ]
     )
-    # Trim left: 12*240 - 1200 = 1680 samples; trim right: 15*240 - 1200 = 2400 samples
-    assert len(trimmed) == 24000 - 1680 - 2400
-    assert int(trimmed[0].item()) == 1680
-    assert int(trimmed[-1].item()) == 24000 - 2400 - 1
+    # Even when trail_frames=2 (absorbed by '.'), right edge is trimmed by energy to ~50 ms
+    trimmed = trim_edge_audio(
+        wav, lead_frames=12, trail_frames=2, sr=sr, hop_length=hop, keep_edge_ms=50.0
+    )
+    # Left trimmed: 12*240 - 1200 = 1680 -> 1200 samples (50 ms) of lead silence remain
+    # Right trimmed by energy: ~1200 samples (50 ms) of trail silence remain (within 1 hop)
+    expected_len = 1200 + speech_n + 1200
+    assert abs(len(trimmed) - expected_len) <= hop
 
     # Synthesis integration with fixed predicted durations
     alpha = _make_alphabet()
@@ -189,9 +198,9 @@ def test_trim_edge_audio_and_synthesis_keeps_keep_edge_ms() -> None:
         trim_edge_spaces=True,
         keep_edge_ms=50.0,
     )
-    # 10 latents = 9600 samples; trim_left = 12*240 - 1200 = 1680; trim_right = 16*240 - 1200 = 2640
+    # 10 latents = 9600 samples; at least lead trim (12*240 - 1200 = 1680 samples) is removed
     assert len(wav_full) == 10 * 960
-    assert len(wav_trim) == len(wav_full) - 1680 - 2640
+    assert len(wav_trim) <= len(wav_full) - 1680
 
 
 def test_load_exclude_lists_string_and_list(tmp_path: Path) -> None:
