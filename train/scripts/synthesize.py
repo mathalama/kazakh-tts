@@ -5,72 +5,22 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import soundfile as sf
 import torch
 
-from ktts.data.edges import pad_edges
-from ktts.data.prepare import Alphabet, resample_audio
+from ktts.data.prepare import Alphabet
 from ktts.data.teacher_data import text_to_ids
 from ktts.paths import get_data_paths
 from ktts.training.train_aligner import load_aligner_from_checkpoint
 from ktts.training.train_autoencoder import load_autoencoder_from_checkpoint
 from ktts.training.train_teacher import (
+    encode_prompt_context,
     load_teacher_from_checkpoint,
     resolve_speaker_id,
     synthesize_from_ids,
 )
-
-
-def _load_prompt_context(
-    prompt_wav_path: Path,
-    prompt_text: str,
-    alphabet: Alphabet,
-    autoencoder: torch.nn.Module,
-    aligner: torch.nn.Module,
-    mel_extractor: torch.nn.Module,
-    ch_mean: torch.Tensor,
-    ch_std: torch.Tensor,
-    device: torch.device,
-    edges: dict[str, Any] | None = None,
-) -> tuple[list[int], torch.Tensor, torch.Tensor]:
-    """Encode prompt wav into normalized latents and durations."""
-    wav, sr = sf.read(str(prompt_wav_path), dtype="float32", always_2d=False)
-    if wav.ndim > 1:
-        wav = wav.mean(axis=1)
-    target_sr = autoencoder.cfg.sample_rate
-    if sr != target_sr:
-        wav = resample_audio(wav, sr, target_sr)
-
-    frame_size = autoencoder.frame_size  # 960
-    if edges:
-        wav = pad_edges(
-            wav,
-            sr=target_sr,
-            pad_ms=float(edges.get("pad_ms", 100.0)),
-            fade_in_ms=float(edges.get("fade_in_ms", 5.0)),
-            fade_out_ms=float(edges.get("fade_out_ms", 10.0)),
-            frame_size=frame_size,
-        )
-        edge_spaces = bool(edges.get("edge_spaces", False))
-    else:
-        trunc_len = (len(wav) // frame_size) * frame_size
-        if trunc_len < frame_size:
-            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
-        wav = wav[:trunc_len]
-        edge_spaces = False
-
-    prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=edge_spaces)
-    wav_t = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).to(device)
-    with torch.inference_mode():
-        mean, _ = autoencoder.encode(wav_t.unsqueeze(0))
-        z_norm = ((mean.float() - ch_mean) / ch_std).squeeze(0).transpose(0, 1)  # (T_p, C)
-        mel = mel_extractor(wav_t.unsqueeze(0))
-        p_ids_t = torch.tensor(prompt_ids, dtype=torch.long, device=device)
-        p_durs = aligner.durations(p_ids_t, mel.squeeze(0))
-    return prompt_ids, p_durs, z_norm
 
 
 def main() -> int:
@@ -161,7 +111,7 @@ def main() -> int:
         aligner, mel_extractor, _ = load_aligner_from_checkpoint(
             args.aligner.expanduser().resolve(), device=dev
         )
-        prompt_ids, prompt_durs, prompt_lats = _load_prompt_context(
+        prompt_ids, prompt_durs, prompt_lats = encode_prompt_context(
             prompt_wav_path=args.prompt_wav.expanduser().resolve(),
             prompt_text=args.prompt_text,
             alphabet=alphabet,

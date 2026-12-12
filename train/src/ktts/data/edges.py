@@ -60,6 +60,51 @@ def pad_edges(
     return pad_to_frame_size(out, frame_size=frame_size)
 
 
+def pad_left_edge(
+    wav: np.ndarray,
+    sr: int,
+    pad_ms: float = 100.0,
+    fade_in_ms: float = 5.0,
+    frame_size: int = 960,
+) -> np.ndarray:
+    """Apply fade-in and left zero padding only; truncate right edge to a multiple of frame_size."""
+    arr = np.asarray(wav, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = arr.mean(axis=1).astype(np.float32, copy=False)
+    out = np.array(arr, dtype=np.float32, copy=True)
+
+    n = out.size
+    if n > 0:
+        fade_in_n = min(n, max(0, int(round(sr * fade_in_ms / 1000.0))))
+        if fade_in_n == 1:
+            out[0] = 0.0
+        elif fade_in_n > 1:
+            t = np.linspace(0.0, 1.0, fade_in_n, dtype=np.float32)
+            out[:fade_in_n] *= 0.5 * (1.0 - np.cos(np.pi * t))
+
+    pad_n = max(0, int(round(sr * pad_ms / 1000.0)))
+    if pad_n > 0:
+        out = np.concatenate([np.zeros(pad_n, dtype=np.float32), out])
+
+    if frame_size > 1:
+        trunc_len = (out.size // frame_size) * frame_size
+        out = out[:trunc_len]
+    return np.ascontiguousarray(out, dtype=np.float32)
+
+
+def add_left_edge_space(ids: list[int], alphabet: Alphabet) -> list[int]:
+    """Ensure token ID sequence starts with a single space token (without adding a trailing one)."""
+    if not ids:
+        return []
+    space_id = alphabet.char_to_id.get(" ")
+    if space_id is None:
+        raise ValueError("Alphabet does not contain space token ' '")
+    out = list(ids)
+    if out[0] != space_id:
+        out.insert(0, space_id)
+    return out
+
+
 def add_edge_spaces(ids: list[int], alphabet: Alphabet) -> list[int]:
     """Ensure token ID sequence starts and ends with a single space token."""
     if not ids:

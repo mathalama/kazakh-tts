@@ -15,16 +15,19 @@ import torch
 from ktts.data.edges import (
     add_edge_spaces,
     add_edge_spaces_text,
+    add_left_edge_space,
     pad_edges,
+    pad_left_edge,
     pad_to_frame_size,
     trim_edge_audio,
 )
 from ktts.data.prepare import Alphabet
 from ktts.data.teacher_data import load_exclude_lists, text_to_ids
-from ktts.models.aligner import AlignerConfig, AlignmentModel
+from ktts.models.aligner import AlignerConfig, AlignerMelExtractor, AlignmentModel
 from ktts.models.autoencoder import AudioAutoencoder, AutoencoderConfig
 from ktts.models.teacher import TeacherConfig, TeacherModel
 from ktts.training.train_teacher import (
+    encode_prompt_context,
     load_teacher_from_checkpoint,
     synthesize_from_ids,
     train_teacher,
@@ -438,3 +441,121 @@ def test_find_truncated_utterances(tmp_path: Path) -> None:
     assert summary["by_threshold_db"]["15"]["loud_end_total"] == 1
     assert (out_dir / "exclude_letter_end.txt").read_text(encoding="utf-8").splitlines() == ["u3"]
     assert (out_dir / "exclude_loud_end_15.txt").read_text(encoding="utf-8").splitlines() == ["u2"]
+
+
+def test_prompted_synthesis_with_edges_no_double_spaces_or_right_pad(tmp_path: Path) -> None:
+    sr = 24000
+    frame_size = 960
+    pad_ms = 100.0
+    pad_n = int(round(sr * pad_ms / 1000.0))  # 2400
+    orig_len = 5000  # non-multiple of 960
+    wav = np.full(orig_len, 0.6, dtype=np.float32)
+
+    # 1. pad_left_edge: left zeros + fade-in, right truncated to 960 with no fade-out or zeros
+    left_only = pad_left_edge(wav, sr=sr, pad_ms=pad_ms, fade_in_ms=5.0, frame_size=frame_size)
+    expected_len = ((pad_n + orig_len) // frame_size) * frame_size  # 7400 // 960 * 960 = 6720
+    assert len(left_only) == expected_len
+    assert np.all(left_only[:pad_n] == 0.0)
+    assert abs(float(left_only[pad_n])) < 1e-6
+    # Right edge has real speech amplitude (no fade-out, no trailing zero padding)
+    assert np.allclose(left_only[-frame_size:], 0.6)
+
+    # 2. encode_prompt_context + synthesize_from_ids: single spaces, no consecutive spaces
+    alpha = _make_alphabet()
+    sp = alpha.char_to_id[" "]
+    assert add_left_edge_space(alpha.encode("аб."), alpha) == [sp, *alpha.encode("аб.")]
+    assert add_left_edge_space([sp, *alpha.encode("аб.")], alpha) == [sp, *alpha.encode("аб.")]
+
+    wav_path = tmp_path / "prompt.wav"
+    sf.write(str(wav_path), wav, sr)
+
+    ae_cfg = AutoencoderConfig(
+        latent_rate_hz=25.0,
+        latent_dim=8,
+        encoder_dim=16,
+        encoder_intermediate_dim=32,
+        encoder_blocks_per_stage=1,
+        decoder_dim=16,
+        decoder_intermediate_dim=32,
+        decoder_num_layers=1,
+    )
+    ae = AudioAutoencoder(ae_cfg).eval()
+    al_cfg = AlignerConfig(vocab_size=len(alpha.tokens), dim=16)
+    aligner = AlignmentModel(al_cfg).eval()
+    mel_ext = AlignerMelExtractor(al_cfg).eval()
+    ch_mean = torch.zeros(1, 8, 1)
+    ch_std = torch.ones(1, 8, 1)
+    edges_meta = {"pad_ms": pad_ms, "fade_in_ms": 5.0, "fade_out_ms": 10.0, "edge_spaces": True}
+
+    p_ids, p_durs, p_lats = encode_prompt_context(
+        wav_path,
+        "аб.",
+        alpha,
+        ae,
+        aligner,
+        mel_ext,
+        ch_mean,
+        ch_std,
+        device="cpu",
+        edges=edges_meta,
+    )
+    # Prompt has leading space only, no trailing space, and latents match truncated left-only wav
+    assert p_ids[0] == sp
+    assert p_ids[-1] != sp
+    assert p_lats.shape[0] == expected_len // frame_size
+
+    # Verify full_ids seen by teacher has single spaces and no consecutive (sp, sp)
+    t_cfg = TeacherConfig(
+        vocab_size=len(alpha.tokens),
+        latent_dim=8,
+        frames_per_latent=4,
+        text_dim=16,
+        text_layers=1,
+        text_heads=2,
+        dit_dim=16,
+        dit_layers=1,
+        dit_heads=2,
+        conv_pos_kernel=3,
+        conv_pos_layers=1,
+        dur_dim=16,
+        dur_layers=1,
+        dur_heads=2,
+    )
+    teacher = TeacherModel(t_cfg).eval()
+    seen_full_ids: list[int] = []
+
+    def _fake_predict(ids_t: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        seen_full_ids.extend(ids_t[0].tolist())
+        # Give prompt exact p_durs, sep_id=12 frames, target chars=6 each, trail space=2 frames
+        n_tot = ids_t.shape[1]
+        durs = torch.full((1, n_tot), 6, dtype=torch.long)
+        durs[0, : len(p_ids)] = p_durs
+        durs[0, len(p_ids)] = 12  # separating space duration
+        durs[0, -1] = 2
+        return durs
+
+    teacher.duration_predictor.predict = _fake_predict  # type: ignore[method-assign]
+    target_ids = text_to_ids("сәлем.", alpha, edge_spaces=True)
+
+    wav_out, _, _ = synthesize_from_ids(
+        teacher,
+        target_ids,
+        ae,
+        ch_mean,
+        ch_std,
+        prompt_ids=p_ids,
+        prompt_durations=p_durs,
+        prompt_latents=p_lats,
+        n_steps=2,
+        seed=7,
+        sep_id=sp,
+        trim_edge_spaces=True,
+        keep_edge_ms=50.0,
+    )
+    assert seen_full_ids == alpha.encode(" аб. сәлем. ")
+    # No two consecutive spaces anywhere in full_ids
+    assert all(
+        not (seen_full_ids[i] == sp and seen_full_ids[i + 1] == sp)
+        for i in range(len(seen_full_ids) - 1)
+    )
+    assert len(wav_out) > 0

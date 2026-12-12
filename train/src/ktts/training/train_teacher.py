@@ -12,16 +12,18 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import soundfile as sf
 import torch
 from torch.utils.data import DataLoader
 
-from ktts.data.edges import trim_edge_audio
-from ktts.data.prepare import Alphabet
+from ktts.data.edges import add_left_edge_space, pad_left_edge, trim_edge_audio
+from ktts.data.prepare import Alphabet, resample_audio
 from ktts.data.teacher_data import (
     BucketBatchSampler,
     TeacherDataset,
     collate_teacher_batch,
     load_exclude_lists,
+    text_to_ids,
 )
 from ktts.models.autoencoder import AudioAutoencoder
 from ktts.models.teacher import TeacherConfig, TeacherModel
@@ -292,6 +294,64 @@ def train_step_teacher(
 
 
 @torch.inference_mode()
+def encode_prompt_context(
+    prompt_wav_path: Path,
+    prompt_text: str,
+    alphabet: Alphabet,
+    autoencoder: AudioAutoencoder,
+    aligner: torch.nn.Module,
+    mel_extractor: torch.nn.Module,
+    ch_mean: torch.Tensor,
+    ch_std: torch.Tensor,
+    device: torch.device | str,
+    *,
+    edges: dict[str, Any] | None = None,
+) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+    """Encode prompt wav into normalized latents and 100 Hz durations.
+
+    With `edges`, pad/fade only the left side and add a leading space only; the right edge is
+    truncated to a multiple of frame_size with no fade-out, no trailing zeros, and no trailing
+    space so prompt + target form one continuous utterance.
+    """
+    dev = torch.device(device)
+    wav, sr = sf.read(str(prompt_wav_path), dtype="float32", always_2d=False)
+    if wav.ndim > 1:
+        wav = wav.mean(axis=1)
+    target_sr = autoencoder.cfg.sample_rate
+    if sr != target_sr:
+        wav = resample_audio(wav, sr, target_sr)
+
+    frame_size = autoencoder.frame_size  # 960
+    if edges:
+        wav = pad_left_edge(
+            wav,
+            sr=target_sr,
+            pad_ms=float(edges.get("pad_ms", 100.0)),
+            fade_in_ms=float(edges.get("fade_in_ms", 5.0)),
+            frame_size=frame_size,
+        )
+        if len(wav) < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
+        prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=False)
+        if edges.get("edge_spaces", False):
+            prompt_ids = add_left_edge_space(prompt_ids, alphabet)
+    else:
+        trunc_len = (len(wav) // frame_size) * frame_size
+        if trunc_len < frame_size:
+            raise ValueError(f"Prompt audio too short ({len(wav)} samples < {frame_size})")
+        wav = wav[:trunc_len]
+        prompt_ids = text_to_ids(prompt_text, alphabet, edge_spaces=False)
+
+    wav_t = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32)).to(dev)
+    mean, _ = autoencoder.encode(wav_t.unsqueeze(0))
+    z_norm = ((mean.float() - ch_mean) / ch_std).squeeze(0).transpose(0, 1)  # (T_p, C)
+    mel = mel_extractor(wav_t.unsqueeze(0))
+    p_ids_t = torch.tensor(prompt_ids, dtype=torch.long, device=dev)
+    p_durs = aligner.durations(p_ids_t, mel.squeeze(0))
+    return prompt_ids, p_durs, z_norm
+
+
+@torch.inference_mode()
 def synthesize_from_ids(
     teacher: TeacherModel,
     target_ids: list[int],
@@ -327,9 +387,12 @@ def synthesize_from_ids(
 
     t_lat0 = time.perf_counter()
     if prompt_ids is not None and prompt_durations is not None and prompt_latents is not None:
-        # Separate prompt and target words, as in running text
-        if sep_id is not None and prompt_ids and prompt_ids[-1] != sep_id:
-            target_ids = [sep_id, *target_ids]
+        # Separate prompt and target with a single space token (no consecutive spaces)
+        if sep_id is not None:
+            if target_ids and target_ids[0] == sep_id:
+                target_ids = target_ids[1:]
+            if prompt_ids and prompt_ids[-1] != sep_id:
+                target_ids = [sep_id, *target_ids]
         full_ids = prompt_ids + target_ids
         ids_t = torch.tensor(full_ids, dtype=torch.long, device=dev).unsqueeze(0)
         lens_t = torch.tensor([len(full_ids)], dtype=torch.long, device=dev)
