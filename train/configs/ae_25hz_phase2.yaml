@@ -38,9 +38,9 @@ loss:
   mrd_weight: 0.1
   complex_stft_weight: 1.0
   kl_weight: 0.001
-  phase_ip_weight: 1.0
-  phase_gd_weight: 2.0
-  phase_iaf_weight: 2.0
+  phase_ip_weight: 0.3
+  phase_gd_weight: 1.0
+  phase_iaf_weight: 1.2
   phase_start_step: 0
   disc_start_step: 5000
   disc_segment_samples: 16384
