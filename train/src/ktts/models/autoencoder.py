@@ -300,6 +300,36 @@ class ISTFTHead(nn.Module):
             )
             return wav
 
+    def forward_with_spec(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return (wav, log_mag, phase) in float32 without modifying forward/ONNX path."""
+        t_frames = x.shape[-1]
+        target_len = t_frames * self.hop_length
+        with torch.amp.autocast(device_type=x.device.type, enabled=False):
+            x_f32 = F.pad(x.float(), (0, 1), mode="replicate")
+            proj = self.out_proj(x_f32.transpose(1, 2)).transpose(1, 2)
+            log_mag, phase = proj.chunk(2, dim=1)
+            mag = torch.exp(log_mag).clamp(max=self.mag_clamp)
+            real = mag * torch.cos(phase)
+            imag = mag * torch.sin(phase)
+            if self.istft_impl == "matmul":
+                wav = self.matmul_istft(
+                    real,
+                    imag,
+                    length=None if self.n_fft % 2 == 0 else target_len,
+                )
+                return wav, log_mag, phase
+            spec = torch.complex(real, imag)
+            wav = torch.istft(
+                spec,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.window.to(dtype=torch.float32, device=x.device),
+                center=True,
+                length=target_len,
+            )
+            return wav, log_mag, phase
+
 
 class AudioDecoder(nn.Module):
     """Latents -> ConvTranspose1d upsampling -> 8 ConvNeXt blocks -> ISTFT head."""
@@ -348,6 +378,15 @@ class AudioDecoder(nn.Module):
         x = self.final_norm(x)
         return self.head(x)
 
+    def decode_with_spec(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode latents and return (wav, log_mag, phase)."""
+        x = self.in_norm(self.in_conv(z))
+        for stage in self.up_stages:
+            x = stage(x)
+        x = self.blocks(x)
+        x = self.final_norm(x)
+        return self.head.forward_with_spec(x)
+
 
 class AudioAutoencoder(nn.Module):
     """VAE audio autoencoder with configurable 12.5 Hz or 25 Hz latent frame rate."""
@@ -378,8 +417,12 @@ class AudioAutoencoder(nn.Module):
             return mean + std * torch.randn_like(std)
         return mean
 
-    def decode(self, z: torch.Tensor) -> torch.Tensor:
-        """Decode latent sequence (B, latent_dim, T_z) into waveform (B, T_z * frame_size)."""
+    def decode(
+        self, z: torch.Tensor, return_spec: bool = False
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Decode latent sequence (B, latent_dim, T_z) into waveform (or (wav, log_mag, phase))."""
+        if return_spec:
+            return self.decoder.decode_with_spec(z)
         return self.decoder(z)
 
     def forward(self, wav: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
