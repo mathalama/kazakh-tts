@@ -393,12 +393,12 @@ def test_extract_teacher_data_synthetic(tmp_path: Path) -> None:
     ds = TeacherDataset(out_dir / "train.jsonl", alphabet, teacher_dir=out_dir)
     assert len(ds) == 1
     item = ds[0]
-    assert item["latents"].shape == (6, 8)
-    assert int(item["durations"].sum().item()) == 4 * 6
+    assert item["latents"].shape == (7, 8)
+    assert int(item["durations"].sum().item()) == 4 * 7
 
     sampler = BucketBatchSampler(ds.lengths, max_frames_per_batch=100, shuffle=False)
     batch = collate_teacher_batch([ds[i] for i in next(iter(sampler))])
-    assert batch["latents"].shape == (1, 6, 8)
+    assert batch["latents"].shape == (1, 7, 8)
 
 
 def test_span_mask_full_and_zero_length() -> None:
